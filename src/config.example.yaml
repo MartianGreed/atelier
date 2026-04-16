@@ -1,0 +1,43 @@
+# atelier config — copied to ~/.atelier/config.yaml on first run.
+# User keys override defaults; anything omitted keeps the built-in value.
+
+defaults:
+  model: opus-4.6
+  project_dir: ~/code
+
+terminal:
+  min_cols: 120
+  min_rows: 40
+  fps: 30
+
+keymap:
+  # Modifiers: ctrl, alt, shift. Combine with '+'. Named keys: enter, esc,
+  # space, tab, backspace, left/right/up/down. Literal punctuation works
+  # directly (?, /, @, #). A value may be a single string or a list.
+  global:
+    quit: ["ctrl+c", "q"]
+    new_session: "ctrl+n"
+    command_palette: "ctrl+k"
+    open_settings: "ctrl+,"
+    help: "?"
+  dashboard:
+    next_item: "j"
+    prev_item: "k"
+    open_item: "enter"
+  new_session:
+    next_block: "tab"
+    prev_block: "shift+tab"
+    cycle_model: "right"
+    cycle_model_back: "left"
+    submit: "ctrl+enter"
+    cancel: "esc"
+  session:
+    toggle_inspector: "i"
+    focus_prompt: "p"
+    focus_timeline: "t"
+    focus_sidebar: "s"
+    scroll_down: "j"
+    scroll_up: "k"
+    pause_agent: "space"
+    stop_agent: "ctrl+x"
+    send_prompt: "ctrl+enter"
