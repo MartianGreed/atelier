@@ -1,6 +1,10 @@
 //! Port of the "Dashboard Dark" frame (V8R26). Stateless render function
 //! — the caller owns the `DashboardData` lifetime (typically a per-frame
-//! arena).
+//! arena). Every string formatted for display goes on that arena too,
+//! because vaxis cells store their grapheme as a *slice reference* into
+//! the original `Segment.text`, not a copy. Stack-local `bufPrint`
+//! buffers would be freed before `vx.render` paints and the terminal
+//! would show garbage bytes. Don't reintroduce `bufPrint` here.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
@@ -9,23 +13,27 @@ const state = @import("../state.zig");
 const widgets = @import("../widgets.zig");
 
 pub const DashboardData = struct {
-    greeting: []const u8,        // "afternoon" → becomes "Good afternoon, Valentin"
-    user_display: []const u8,    // "Valentin"
-    user_initials: []const u8,   // "VD"
+    greeting: []const u8,
+    user_display: []const u8,
+    user_initials: []const u8,
     active_agents: u32,
     sessions_today: u32,
     sessions_today_delta: i32,
     tokens_total: u64,
-    avg_cost_text: []const u8,   // free-form label e.g. "8m"
+    avg_cost_text: []const u8,
     projects: []const state.Project,
     sessions: []const state.Session,
-    connection_host: []const u8, // "anthropic.com"
-    spend_today_text: []const u8, // "$2.40 today"
+    connection_host: []const u8,
+    spend_today_text: []const u8,
+    uptime_text: []const u8,
 };
 
-/// Compute a DashboardData snapshot from StateProvider + current time.
-/// All string allocations land in `a` (typically a per-frame arena).
-pub fn compute(a: std.mem.Allocator, sp: state.StateProvider, user_display: []const u8) !DashboardData {
+pub fn compute(
+    a: std.mem.Allocator,
+    sp: state.StateProvider,
+    user_display: []const u8,
+    user_initials: []const u8,
+) !DashboardData {
     const projects = try sp.listProjects(a);
     const sessions = try sp.listSessions(a, null);
 
@@ -40,21 +48,20 @@ pub fn compute(a: std.mem.Allocator, sp: state.StateProvider, user_display: []co
         tokens +|= s.tokens;
     }
 
-    const initials = try initialsOf(a, user_display);
-
     return .{
         .greeting = greetingFor(std.time.timestamp()),
         .user_display = user_display,
-        .user_initials = initials,
+        .user_initials = user_initials,
         .active_agents = active,
         .sessions_today = today,
-        .sessions_today_delta = @intCast(@min(@as(i32, @intCast(today)), 3)), // placeholder
+        .sessions_today_delta = @intCast(@min(@as(i32, @intCast(today)), 3)),
         .tokens_total = tokens,
         .avg_cost_text = "8m",
         .projects = projects,
         .sessions = sessions,
         .connection_host = "anthropic.com",
         .spend_today_text = "$2.40 today",
+        .uptime_text = "uptime 4d 12h",
     };
 }
 
@@ -68,7 +75,10 @@ fn greetingFor(epoch_s: i64) []const u8 {
     return "evening";
 }
 
-fn initialsOf(a: std.mem.Allocator, name: []const u8) ![]const u8 {
+pub fn initialsOf(a: std.mem.Allocator, name: []const u8) ![]const u8 {
+    if (name.len == 0) return a.dupe(u8, "?");
+
+    // Prefer first letter of each whitespace/hyphen/underscore-separated word.
     var out: [4]u8 = undefined;
     var i: usize = 0;
     var take_next = true;
@@ -83,30 +93,34 @@ fn initialsOf(a: std.mem.Allocator, name: []const u8) ![]const u8 {
             take_next = false;
         }
     }
-    if (i == 0) return a.dupe(u8, "?");
+
+    // If the name is a single word, fall back to the first two characters
+    // so "valentin" → "VA" instead of a lonely "V".
+    if (i < 2 and name.len >= 2) {
+        out[0] = std.ascii.toUpper(name[0]);
+        out[1] = std.ascii.toUpper(name[1]);
+        return a.dupe(u8, out[0..2]);
+    }
+
     return a.dupe(u8, out[0..i]);
 }
 
-/// Draw the dashboard into `root`. Expects `root` to cover the full screen.
 pub fn render(
     allocator: std.mem.Allocator,
     root: vaxis.Window,
-    cfg: anytype, // duck-typed — needs .global with []Binding so we can pull key labels
+    cfg: anytype,
     p: theme.Palette,
     d: DashboardData,
 ) !void {
     widgets.fillBg(root, p.bg);
 
-    // Top bar: 2 rows (content + border).
     const topbar = root.child(.{ .height = 2 });
-    drawTopbar(topbar, p, d);
+    try drawTopbar(allocator, topbar, p, d);
 
-    // Footer: 1 row at the bottom.
     const foot_y: i17 = if (root.height > 0) @intCast(root.height - 1) else 0;
     const footer = root.child(.{ .y_off = foot_y, .height = 1 });
-    drawFooter(allocator, footer, p, cfg, d);
+    try drawFooter(allocator, footer, p, cfg, d);
 
-    // Body: everything in between.
     const body_h: u16 = if (root.height > 3) root.height - 3 else 0;
     const body = root.child(.{ .y_off = 2, .height = body_h });
     try drawBody(allocator, body, p, d);
@@ -114,7 +128,7 @@ pub fn render(
 
 // ─── topbar ───────────────────────────────────────────────────────────────
 
-fn drawTopbar(bar: vaxis.Window, p: theme.Palette, d: DashboardData) void {
+fn drawTopbar(a: std.mem.Allocator, bar: vaxis.Window, p: theme.Palette, d: DashboardData) !void {
     widgets.fillBg(bar, p.bg);
 
     const left = [_]vaxis.Segment{
@@ -129,18 +143,20 @@ fn drawTopbar(bar: vaxis.Window, p: theme.Palette, d: DashboardData) void {
     };
     widgets.printLeft(bar, 0, 2, &left);
 
-    var active_buf: [32]u8 = undefined;
-    const active_text = std.fmt.bufPrint(&active_buf, "{d} active", .{d.active_agents}) catch "n/a";
+    const active_text = try std.fmt.allocPrint(a, "{d} active", .{d.active_agents});
 
     const right = [_]vaxis.Segment{
         widgets.dotSegment(p.live, p.bg),
         .{ .text = active_text, .style = .{ .fg = p.text, .bg = p.bg } },
-        .{ .text = "  ", .style = .{ .bg = p.bg } },
+        .{ .text = "   ", .style = .{ .bg = p.bg } },
         .{ .text = d.spend_today_text, .style = .{ .fg = p.muted, .bg = p.bg } },
+        .{ .text = "   ", .style = .{ .bg = p.bg } },
+        .{ .text = d.uptime_text, .style = .{ .fg = p.muted, .bg = p.bg } },
         .{ .text = "  ", .style = .{ .bg = p.bg } },
         .{ .text = d.user_initials, .style = .{ .fg = p.text, .bg = p.surface, .bold = true } },
     };
-    const right_w: u16 = @intCast(2 + active_text.len + 2 + d.spend_today_text.len + 2 + d.user_initials.len);
+    var right_w: u16 = 0;
+    for (right) |seg| right_w +|= @intCast(seg.text.len);
     widgets.printRight(bar, 0, right_w + 2, &right);
 
     widgets.hline(bar, 1, p.border, p.bg);
@@ -149,13 +165,12 @@ fn drawTopbar(bar: vaxis.Window, p: theme.Palette, d: DashboardData) void {
 // ─── footer ───────────────────────────────────────────────────────────────
 
 fn drawFooter(
-    allocator: std.mem.Allocator,
+    a: std.mem.Allocator,
     foot: vaxis.Window,
     p: theme.Palette,
     cfg: anytype,
     d: DashboardData,
-) void {
-    _ = allocator;
+) !void {
     widgets.fillBg(foot, p.bg);
 
     const quit = firstDisplay(cfg.global, "quit") orelse "q";
@@ -164,12 +179,11 @@ fn drawFooter(
     const st = firstDisplay(cfg.global, "open_settings") orelse "ctrl+,";
     const help = firstDisplay(cfg.global, "help") orelse "?";
 
-    var buf: [256]u8 = undefined;
-    const left_text = std.fmt.bufPrint(
-        &buf,
+    const left_text = try std.fmt.allocPrint(
+        a,
         "{s} new session · {s} palette · {s} settings · {s} help · {s} quit",
         .{ ns, cp, st, help, quit },
-    ) catch "";
+    );
     const left = [_]vaxis.Segment{.{ .text = left_text, .style = .{ .fg = p.dim, .bg = p.bg } }};
     widgets.printLeft(foot, 0, 2, &left);
 
@@ -200,44 +214,37 @@ fn drawBody(a: std.mem.Allocator, body: vaxis.Window, p: theme.Palette, d: Dashb
 
     var y: u16 = 1;
 
-    // OVERVIEW overline
     const overview = [_]vaxis.Segment{
         .{ .text = "OVERVIEW", .style = .{ .fg = p.label, .bg = p.bg, .bold = true } },
     };
     widgets.printLeft(body, y, inner_x, &overview);
     y += 1;
 
-    // Greeting headline
-    var greet_buf: [128]u8 = undefined;
-    const greet_text = std.fmt.bufPrint(&greet_buf, "Good {s}, {s}", .{ d.greeting, d.user_display }) catch "Welcome";
+    const greet_text = try std.fmt.allocPrint(a, "Good {s}, {s}", .{ d.greeting, d.user_display });
     const greet = [_]vaxis.Segment{
         .{ .text = greet_text, .style = .{ .fg = p.text, .bg = p.bg, .bold = true } },
     };
     widgets.printLeft(body, y, inner_x, &greet);
     y += 1;
 
-    var sub_buf: [128]u8 = undefined;
     const running = countRunning(d.sessions);
     const proj_count = countActiveProjects(d.sessions);
-    const sub_text = std.fmt.bufPrint(&sub_buf, "You have {d} agent{s} running across {d} project{s}.", .{
+    const sub_text = try std.fmt.allocPrint(a, "You have {d} agent{s} running across {d} project{s}.", .{
         running, pluralS(running), proj_count, pluralS(proj_count),
-    }) catch "";
+    });
     const sub = [_]vaxis.Segment{
         .{ .text = sub_text, .style = .{ .fg = p.muted, .bg = p.bg } },
     };
     widgets.printLeft(body, y, inner_x, &sub);
     y += 2;
 
-    // Stats row: 4 cards, gap 2, each 5 rows tall.
     const stat_w: u16 = if (inner_w >= 4 * 16 + 3 * 2) (inner_w - 3 * 2) / 4 else inner_w / 4;
-    drawStatCards(body, inner_x, y, stat_w, p, d);
+    try drawStatCards(a, body, inner_x, y, stat_w, p, d);
     y += 6;
 
-    // Active sessions section.
-    y = try drawActiveSessions(body, inner_x, y, inner_w, p, d);
+    y = try drawActiveSessions(a, body, inner_x, y, inner_w, p, d);
     y += 1;
 
-    // Lower 2-column: Recent projects | Suggested actions.
     if (y < body.height) {
         try drawLowerRow(a, body, inner_x, y, inner_w, p, d);
     }
@@ -275,20 +282,37 @@ fn pluralS(n: u32) []const u8 {
 // ─── stat cards ───────────────────────────────────────────────────────────
 
 fn drawStatCards(
+    a: std.mem.Allocator,
     body: vaxis.Window,
     x: u16,
     y: u16,
     card_w: u16,
     p: theme.Palette,
     d: DashboardData,
-) void {
-    drawStatCard(body, x + 0 * (card_w + 2), y, card_w, p, "Active agents", d.active_agents, null);
-    drawStatCard(body, x + 1 * (card_w + 2), y, card_w, p, "Sessions today", d.sessions_today, d.sessions_today_delta);
-    drawStatCardText(body, x + 2 * (card_w + 2), y, card_w, p, "Tokens", tokensFormat(d.tokens_total));
-    drawStatCardText(body, x + 3 * (card_w + 2), y, card_w, p, "Avg cost", d.avg_cost_text);
+) !void {
+    const val_active = try std.fmt.allocPrint(a, "{d}", .{d.active_agents});
+    try drawStatCard(a, body, x + 0 * (card_w + 2), y, card_w, p, "Active agents", val_active, null);
+
+    const val_today = try std.fmt.allocPrint(a, "{d}", .{d.sessions_today});
+    try drawStatCard(a, body, x + 1 * (card_w + 2), y, card_w, p, "Sessions today", val_today, d.sessions_today_delta);
+
+    const val_tokens = try tokensFormat(a, d.tokens_total);
+    try drawStatCard(a, body, x + 2 * (card_w + 2), y, card_w, p, "Tokens", val_tokens, null);
+
+    try drawStatCard(a, body, x + 3 * (card_w + 2), y, card_w, p, "Avg cost", d.avg_cost_text, null);
 }
 
-fn drawStatCard(body: vaxis.Window, x: u16, y: u16, w: u16, p: theme.Palette, label: []const u8, value: u32, delta: ?i32) void {
+fn drawStatCard(
+    a: std.mem.Allocator,
+    body: vaxis.Window,
+    x: u16,
+    y: u16,
+    w: u16,
+    p: theme.Palette,
+    label: []const u8,
+    value: []const u8,
+    delta: ?i32,
+) !void {
     const h: u16 = 5;
     if (x + w > body.width or y + h > body.height) return;
     const card = body.child(.{ .x_off = @intCast(x), .y_off = @intCast(y), .width = w, .height = h });
@@ -300,65 +324,43 @@ fn drawStatCard(body: vaxis.Window, x: u16, y: u16, w: u16, p: theme.Palette, la
     };
     widgets.printLeft(card, 1, 2, &lbl);
 
-    var buf: [32]u8 = undefined;
-    const val = std.fmt.bufPrint(&buf, "{d}", .{value}) catch "?";
-    const val_seg = [_]vaxis.Segment{
-        .{ .text = val, .style = .{ .fg = p.text, .bg = p.surface, .bold = true } },
-    };
-    widgets.printLeft(card, 2, 2, &val_seg);
-
+    // Delta in top-right, aligned with the label row.
     if (delta) |dv| {
-        var dbuf: [16]u8 = undefined;
         const txt = if (dv >= 0)
-            std.fmt.bufPrint(&dbuf, "+{d}", .{dv}) catch "+?"
+            try std.fmt.allocPrint(a, "+{d}", .{dv})
         else
-            std.fmt.bufPrint(&dbuf, "{d}", .{dv}) catch "?";
-        const col: u16 = @intCast(2 + val.len + 1);
+            try std.fmt.allocPrint(a, "{d}", .{dv});
+        const fg = if (dv >= 0) p.diff_add else p.warn;
         const seg = [_]vaxis.Segment{
-            .{ .text = txt, .style = .{ .fg = p.diff_add, .bg = p.surface } },
+            .{ .text = txt, .style = .{ .fg = fg, .bg = p.surface, .bold = true } },
         };
-        widgets.printLeft(card, 2, col, &seg);
+        const tw: u16 = @intCast(txt.len);
+        if (card.width > tw + 2) {
+            widgets.printLeft(card, 1, card.width - 2 - tw, &seg);
+        }
     }
-}
 
-fn drawStatCardText(body: vaxis.Window, x: u16, y: u16, w: u16, p: theme.Palette, label: []const u8, value: []const u8) void {
-    const h: u16 = 5;
-    if (x + w > body.width or y + h > body.height) return;
-    const card = body.child(.{ .x_off = @intCast(x), .y_off = @intCast(y), .width = w, .height = h });
-    widgets.fillBg(card, p.surface);
-    widgets.roundedBorder(card, p.border, p.surface);
-
-    const lbl = [_]vaxis.Segment{
-        .{ .text = label, .style = .{ .fg = p.dim, .bg = p.surface } },
-    };
-    widgets.printLeft(card, 1, 2, &lbl);
-    const val = [_]vaxis.Segment{
+    const val_seg = [_]vaxis.Segment{
         .{ .text = value, .style = .{ .fg = p.text, .bg = p.surface, .bold = true } },
     };
-    widgets.printLeft(card, 2, 2, &val);
+    widgets.printLeft(card, 2, 2, &val_seg);
 }
 
-fn tokensFormat(n: u64) []const u8 {
-    // Static buffer is ok here — called during draw only, and we pass the
-    // returned slice straight to vaxis.print without crossing frames.
-    const S = struct {
-        var buf: [16]u8 = undefined;
-    };
+fn tokensFormat(a: std.mem.Allocator, n: u64) ![]const u8 {
     if (n >= 1_000_000) {
-        return std.fmt.bufPrint(&S.buf, "{d:.1}M", .{@as(f64, @floatFromInt(n)) / 1_000_000.0}) catch "?";
+        return std.fmt.allocPrint(a, "{d:.1}M", .{@as(f64, @floatFromInt(n)) / 1_000_000.0});
     }
     if (n >= 1_000) {
-        return std.fmt.bufPrint(&S.buf, "{d}k", .{n / 1_000}) catch "?";
+        return std.fmt.allocPrint(a, "{d}k", .{n / 1_000});
     }
-    return std.fmt.bufPrint(&S.buf, "{d}", .{n}) catch "?";
+    return std.fmt.allocPrint(a, "{d}", .{n});
 }
 
 // ─── active sessions ──────────────────────────────────────────────────────
 
-fn drawActiveSessions(body: vaxis.Window, x: u16, y_in: u16, w: u16, p: theme.Palette, d: DashboardData) !u16 {
+fn drawActiveSessions(a: std.mem.Allocator, body: vaxis.Window, x: u16, y_in: u16, w: u16, p: theme.Palette, d: DashboardData) !u16 {
     var y = y_in;
 
-    // Header row: "Active sessions" … "View all →"
     const title = [_]vaxis.Segment{
         .{ .text = "Active sessions", .style = .{ .fg = p.text, .bg = p.bg, .bold = true } },
     };
@@ -371,15 +373,18 @@ fn drawActiveSessions(body: vaxis.Window, x: u16, y_in: u16, w: u16, p: theme.Pa
     widgets.printLeft(body, y, vx, &view);
     y += 2;
 
-    // Card: list of rows.
+    // Filter running sessions onto the arena (no page_allocator leak).
     var running: std.ArrayList(state.Session) = .empty;
-    defer running.deinit(std.heap.page_allocator);
     for (d.sessions) |s| {
-        if (s.status == .running) try running.append(std.heap.page_allocator, s);
+        if (s.status == .running) try running.append(a, s);
     }
+    if (running.items.len == 0) return y;
 
-    const list_h: u16 = @intCast(@min(@as(usize, 6), running.items.len * 2 + 1));
-    if (list_h == 0) return y;
+    // Two rows per session + 1 top padding. Clip at remaining body height.
+    const desired_h: usize = running.items.len * 2 + 1;
+    const avail: usize = if (body.height > y) body.height - y else 0;
+    const list_h: u16 = @intCast(@min(desired_h, avail));
+    if (list_h < 3) return y;
 
     const card = body.child(.{ .x_off = @intCast(x), .y_off = @intCast(y), .width = w, .height = list_h });
     widgets.fillBg(card, p.surface);
@@ -387,16 +392,17 @@ fn drawActiveSessions(body: vaxis.Window, x: u16, y_in: u16, w: u16, p: theme.Pa
 
     var row: u16 = 1;
     for (running.items) |s| {
-        if (row >= list_h - 1) break;
-        drawSessionRow(card, row, w, p, s);
+        // Need row+0 for text plus a blank separator line, and the bottom
+        // border sits at row == list_h-1. Stop when another row wouldn't fit.
+        if (row + 1 >= list_h) break;
+        try drawSessionRow(a, card, row, w, p, s);
         row += 2;
     }
 
     return y + list_h;
 }
 
-fn drawSessionRow(card: vaxis.Window, row: u16, w: u16, p: theme.Palette, s: state.Session) void {
-    // Project · model · status text ........... progress bar  runtime
+fn drawSessionRow(a: std.mem.Allocator, card: vaxis.Window, row: u16, w: u16, p: theme.Palette, s: state.Session) !void {
     const dot_color = if (s.status == .running) p.live else p.warn;
 
     const segs = [_]vaxis.Segment{
@@ -409,11 +415,9 @@ fn drawSessionRow(card: vaxis.Window, row: u16, w: u16, p: theme.Palette, s: sta
     };
     widgets.printLeft(card, row, 2, &segs);
 
-    // Runtime text + progress bar on the right.
-    var rbuf: [16]u8 = undefined;
-    const run_text = runtimeLabel(&rbuf, s);
+    const run_text = try runtimeLabel(a, s);
     const run_w: u16 = @intCast(run_text.len);
-    const bar_w: u16 = 10;
+    const bar_w: u16 = 18;
     const right_pad: u16 = 2;
     const total_right: u16 = bar_w + 2 + run_w + right_pad;
     if (w > total_right) {
@@ -426,32 +430,29 @@ fn drawSessionRow(card: vaxis.Window, row: u16, w: u16, p: theme.Palette, s: sta
     }
 }
 
-fn runtimeLabel(buf: []u8, s: state.Session) []const u8 {
+fn runtimeLabel(a: std.mem.Allocator, s: state.Session) ![]const u8 {
     const now = std.time.milliTimestamp();
     const ms_elapsed = @max(now - s.started_at_ms, 0);
     const min_ms: i64 = 60 * 1000;
     const hour_ms: i64 = 60 * min_ms;
     if (ms_elapsed < hour_ms) {
-        return std.fmt.bufPrint(buf, "{d}m", .{@divFloor(ms_elapsed, min_ms)}) catch "?";
+        return std.fmt.allocPrint(a, "{d}m", .{@divFloor(ms_elapsed, min_ms)});
     }
     const hours = @divFloor(ms_elapsed, hour_ms);
     const mins = @divFloor(@rem(ms_elapsed, hour_ms), min_ms);
-    return std.fmt.bufPrint(buf, "{d}h {d}m", .{ hours, mins }) catch "?";
+    return std.fmt.allocPrint(a, "{d}h {d}m", .{ hours, mins });
 }
 
 // ─── lower row ────────────────────────────────────────────────────────────
 
 fn drawLowerRow(a: std.mem.Allocator, body: vaxis.Window, x: u16, y_in: u16, w: u16, p: theme.Palette, d: DashboardData) !void {
-    _ = a;
     const col_w: u16 = (w - 2) / 2;
 
-    // Left column: Recent projects
     const left_title = [_]vaxis.Segment{
         .{ .text = "Recent projects", .style = .{ .fg = p.text, .bg = p.bg, .bold = true } },
     };
     widgets.printLeft(body, y_in, x, &left_title);
 
-    // Right column: Suggested actions
     const right_x: u16 = x + col_w + 2;
     const right_title = [_]vaxis.Segment{
         .{ .text = "Suggested actions", .style = .{ .fg = p.text, .bg = p.bg, .bold = true } },
@@ -459,12 +460,11 @@ fn drawLowerRow(a: std.mem.Allocator, body: vaxis.Window, x: u16, y_in: u16, w: 
     widgets.printLeft(body, y_in, right_x, &right_title);
 
     const start_y: u16 = y_in + 2;
-    drawProjectCards(body, x, start_y, col_w, p, d);
+    try drawProjectCards(a, body, x, start_y, col_w, p, d);
     drawSuggestedActions(body, right_x, start_y, col_w, p);
 }
 
-fn drawProjectCards(body: vaxis.Window, x: u16, y: u16, w: u16, p: theme.Palette, d: DashboardData) void {
-    // 2x2 grid, each ~4 rows tall with a 1-cell gap.
+fn drawProjectCards(a: std.mem.Allocator, body: vaxis.Window, x: u16, y: u16, w: u16, p: theme.Palette, d: DashboardData) !void {
     const card_w: u16 = if (w >= 2) (w - 2) / 2 else w;
     const card_h: u16 = 4;
     const limit: usize = @min(@as(usize, 4), d.projects.len);
@@ -474,11 +474,11 @@ fn drawProjectCards(body: vaxis.Window, x: u16, y: u16, w: u16, p: theme.Palette
         const cx = x + ci * (card_w + 2);
         const cy = y + ri * (card_h + 1);
         if (cx + card_w > body.width or cy + card_h > body.height) continue;
-        drawProjectCard(body, cx, cy, card_w, card_h, p, proj);
+        try drawProjectCard(a, body, cx, cy, card_w, card_h, p, proj);
     }
 }
 
-fn drawProjectCard(body: vaxis.Window, x: u16, y: u16, w: u16, h: u16, p: theme.Palette, proj: state.Project) void {
+fn drawProjectCard(a: std.mem.Allocator, body: vaxis.Window, x: u16, y: u16, w: u16, h: u16, p: theme.Palette, proj: state.Project) !void {
     const card = body.child(.{ .x_off = @intCast(x), .y_off = @intCast(y), .width = w, .height = h });
     widgets.fillBg(card, p.surface);
     widgets.roundedBorder(card, p.border, p.surface);
@@ -489,14 +489,19 @@ fn drawProjectCard(body: vaxis.Window, x: u16, y: u16, w: u16, h: u16, p: theme.
         .archived => p.inactive,
     };
     const title = [_]vaxis.Segment{
-        .{ .text = "● ", .style = .{ .fg = dot_color, .bg = p.surface } },
         .{ .text = proj.name, .style = .{ .fg = p.text, .bg = p.surface, .bold = true } },
     };
     widgets.printLeft(card, 1, 2, &title);
+    // Dot in the top-right corner of the card.
+    if (card.width >= 3) {
+        card.writeCell(card.width - 3, 1, .{
+            .char = .{ .grapheme = "●", .width = 1 },
+            .style = .{ .fg = dot_color, .bg = p.surface },
+        });
+    }
 
-    var buf: [32]u8 = undefined;
     const status_text = switch (proj.status) {
-        .active => std.fmt.bufPrint(&buf, "{d} active", .{proj.active_sessions}) catch "active",
+        .active => try std.fmt.allocPrint(a, "{d} active", .{proj.active_sessions}),
         .idle => "idle",
         .archived => "archived",
     };
@@ -504,34 +509,6 @@ fn drawProjectCard(body: vaxis.Window, x: u16, y: u16, w: u16, h: u16, p: theme.
         .{ .text = status_text, .style = .{ .fg = p.dim, .bg = p.surface } },
     };
     widgets.printLeft(card, 2, 2, &status);
-}
-
-// ─── tests ────────────────────────────────────────────────────────────────
-
-test "greetingFor returns expected labels" {
-    try std.testing.expect(std.mem.eql(u8, greetingFor(3 * 3600), "night"));
-    try std.testing.expect(std.mem.eql(u8, greetingFor(9 * 3600), "morning"));
-    try std.testing.expect(std.mem.eql(u8, greetingFor(14 * 3600), "afternoon"));
-    try std.testing.expect(std.mem.eql(u8, greetingFor(20 * 3600), "evening"));
-}
-
-test "initialsOf picks letters per word boundary" {
-    const a = std.testing.allocator;
-    {
-        const v = try initialsOf(a, "valentin");
-        defer a.free(v);
-        try std.testing.expect(std.mem.eql(u8, v, "V"));
-    }
-    {
-        const v = try initialsOf(a, "valentin dosimont");
-        defer a.free(v);
-        try std.testing.expect(std.mem.eql(u8, v, "VD"));
-    }
-    {
-        const v = try initialsOf(a, "");
-        defer a.free(v);
-        try std.testing.expect(std.mem.eql(u8, v, "?"));
-    }
 }
 
 fn drawSuggestedActions(body: vaxis.Window, x: u16, y: u16, w: u16, p: theme.Palette) void {
@@ -561,4 +538,34 @@ fn drawSuggestedActions(body: vaxis.Window, x: u16, y: u16, w: u16, p: theme.Pal
             widgets.printLeft(card, 1, 5, &sub);
         }
     }
+}
+
+// ─── tests ────────────────────────────────────────────────────────────────
+
+test "greetingFor returns expected labels" {
+    try std.testing.expect(std.mem.eql(u8, greetingFor(3 * 3600), "night"));
+    try std.testing.expect(std.mem.eql(u8, greetingFor(9 * 3600), "morning"));
+    try std.testing.expect(std.mem.eql(u8, greetingFor(14 * 3600), "afternoon"));
+    try std.testing.expect(std.mem.eql(u8, greetingFor(20 * 3600), "evening"));
+}
+
+test "initialsOf picks letters per word boundary" {
+    const a = std.testing.allocator;
+    {
+        const v = try initialsOf(a, "valentin dosimont");
+        defer a.free(v);
+        try std.testing.expect(std.mem.eql(u8, v, "VD"));
+    }
+    {
+        const v = try initialsOf(a, "");
+        defer a.free(v);
+        try std.testing.expect(std.mem.eql(u8, v, "?"));
+    }
+}
+
+test "initialsOf falls back to first two chars when single word" {
+    const a = std.testing.allocator;
+    const v = try initialsOf(a, "valentindosimont");
+    defer a.free(v);
+    try std.testing.expect(std.mem.eql(u8, v, "VA"));
 }

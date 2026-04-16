@@ -7,6 +7,9 @@ const dashboard = @import("screens/dashboard.zig");
 const new_session = @import("screens/new_session.zig");
 const session_screen = @import("screens/session.zig");
 const mock = @import("agents/mock.zig");
+const claude_adapter = @import("agents/claude.zig");
+const registry_mod = @import("agents/registry.zig");
+const runner = @import("agents/runner.zig");
 
 pub const std_options: std.Options = .{
     .log_level = .warn,
@@ -16,6 +19,7 @@ test {
     std.testing.refAllDecls(config);
     std.testing.refAllDecls(state);
     std.testing.refAllDecls(dashboard);
+    std.testing.refAllDecls(registry_mod);
 }
 
 const Event = union(enum) {
@@ -27,6 +31,55 @@ const Event = union(enum) {
 
 const Route = enum { dashboard, new_session, session };
 
+const version = "atelier 0.1.0";
+
+fn isHelp(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--help") or
+        std.mem.eql(u8, arg, "-h") or
+        std.mem.eql(u8, arg, "help");
+}
+
+fn isVersion(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V");
+}
+
+fn printHelp() void {
+    const text =
+        \\atelier — a studio for coding agents
+        \\
+        \\USAGE
+        \\  atelier                       Launch the TUI (dashboard).
+        \\  atelier <command> [args…]     Run a non-interactive command.
+        \\  atelier --help | -h           Show this help.
+        \\  atelier --version | -V        Print the version.
+        \\
+        \\COMMANDS
+        \\  config path                   Print the resolved config path
+        \\                                (~/.atelier/config.yaml).
+        \\  config check                  Validate the YAML config and report
+        \\                                how many keybindings parsed per scope.
+        \\  state check                   Ensure ~/.atelier is seeded and report
+        \\                                project / session counts on disk.
+        \\  agents [names…]               Probe installed coding-agent CLIs
+        \\                                (default: claude, codex, opencode).
+        \\
+        \\FILES
+        \\  ~/.atelier/config.yaml        User config (keymap, terminal, defaults).
+        \\  ~/.atelier/projects.json      Seeded / user-created projects.
+        \\  ~/.atelier/sessions/*.json    One file per session, log appended live.
+        \\
+        \\KEYS IN THE TUI
+        \\  Ctrl+N         new session        Ctrl+K     command palette (todo)
+        \\  Enter          open first session Esc        back to dashboard
+        \\  i              toggle inspector   Ctrl+Enter send prompt / launch
+        \\  j / k          scroll timeline    Tab        next form field
+        \\  q | Ctrl+C     quit
+        \\  All keys are rebindable in ~/.atelier/config.yaml.
+        \\
+    ;
+    std.debug.print("{s}", .{text});
+}
+
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -35,11 +88,29 @@ pub fn main() !void {
     const args = try std.process.argsAlloc(allocator);
     defer std.process.argsFree(allocator, args);
 
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "config")) {
-        return runConfigSubcommand(allocator, args[2..]);
-    }
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "state")) {
-        return runStateSubcommand(allocator, args[2..]);
+    if (args.len >= 2) {
+        const cmd = args[1];
+        if (isHelp(cmd)) {
+            printHelp();
+            return;
+        }
+        if (isVersion(cmd)) {
+            std.debug.print("{s}\n", .{version});
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "config")) {
+            return runConfigSubcommand(allocator, args[2..]);
+        }
+        if (std.mem.eql(u8, cmd, "state")) {
+            return runStateSubcommand(allocator, args[2..]);
+        }
+        if (std.mem.eql(u8, cmd, "agents")) {
+            return runAgentsSubcommand(allocator, args[2..]);
+        }
+        // Unknown subcommand: print error + usage and exit non-zero.
+        std.debug.print("atelier: unknown command '{s}'\n\n", .{cmd});
+        printHelp();
+        std.process.exit(2);
     }
 
     var cfg = config.load(allocator) catch |err| {
@@ -61,8 +132,17 @@ pub fn main() !void {
 }
 
 fn runConfigSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void {
-    if (args.len == 0) {
-        std.debug.print("usage: atelier config <path|check>\n", .{});
+    if (args.len == 0 or isHelp(args[0])) {
+        std.debug.print(
+            \\atelier config — inspect and validate the user config
+            \\
+            \\USAGE
+            \\  atelier config path    Print the resolved config file path
+            \\                         (~/.atelier/config.yaml).
+            \\  atelier config check   Load + validate the config; report the
+            \\                         number of keybindings per scope.
+            \\
+        , .{});
         return;
     }
     if (std.mem.eql(u8, args[0], "path")) {
@@ -88,9 +168,21 @@ fn runConfigSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void
 }
 
 fn runStateSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void {
-    if (args.len == 0 or !std.mem.eql(u8, args[0], "check")) {
-        std.debug.print("usage: atelier state check\n", .{});
+    if (args.len == 0 or isHelp(args[0])) {
+        std.debug.print(
+            \\atelier state — inspect the on-disk state
+            \\
+            \\USAGE
+            \\  atelier state check    Create ~/.atelier if missing, seed default
+            \\                         projects and sessions on first run, and
+            \\                         report the counts found on disk.
+            \\
+        , .{});
         return;
+    }
+    if (!std.mem.eql(u8, args[0], "check")) {
+        std.debug.print("atelier: unknown state subcommand '{s}'. Try `atelier state --help`.\n", .{args[0]});
+        std.process.exit(2);
     }
     const paths = try config.resolveConfigPath(allocator);
     defer allocator.free(paths.full);
@@ -106,6 +198,45 @@ fn runStateSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void 
     const projects = try sp.listProjects(a);
     const sessions = try sp.listSessions(a, null);
     std.debug.print("ok: {d} projects, {d} sessions\n", .{ projects.len, sessions.len });
+}
+
+fn runAgentsSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void {
+    if (args.len >= 1 and isHelp(args[0])) {
+        std.debug.print(
+            \\atelier agents — probe installed coding-agent CLIs via `--version`
+            \\
+            \\USAGE
+            \\  atelier agents                 Probe the default set
+            \\                                 (claude, codex, opencode).
+            \\  atelier agents <name>…         Probe specific binaries by name.
+            \\
+        , .{});
+        return;
+    }
+    var reg = registry_mod.Registry.init(allocator);
+    defer reg.deinit();
+
+    const defaults = [_][]const u8{ "claude", "codex", "opencode" };
+    const bins: []const []const u8 = if (args.len == 0) &defaults else blk: {
+        const slice = try allocator.alloc([]const u8, args.len);
+        for (args, 0..) |a, i| slice[i] = a;
+        break :blk slice;
+    };
+    defer if (args.len > 0) allocator.free(bins);
+
+    for (bins) |bin| {
+        const a = reg.probe(bin) catch registry_mod.Availability{
+            .installed = false,
+            .version = "",
+            .checked_at_ms = 0,
+        };
+        const marker: []const u8 = if (a.installed) "✓" else "✗";
+        if (a.installed) {
+            std.debug.print("{s}  {s:<10}  {s}\n", .{ marker, bin, a.version });
+        } else {
+            std.debug.print("{s}  {s:<10}  not found\n", .{ marker, bin });
+        }
+    }
 }
 
 fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.StateProvider) !void {
@@ -132,6 +263,14 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
     defer ns.deinit();
     var ss = session_screen.State.init(allocator);
     defer ss.deinit();
+
+    // Agent backends. Mock is always available; claude is resolved at
+    // submit time based on the session's `backend` field.
+    var mock_adapter = mock.Adapter.init(allocator);
+    var claude_a = claude_adapter.Adapter.init(allocator, "claude", &.{});
+
+    var reg = registry_mod.Registry.init(allocator);
+    defer reg.deinit();
 
     // Currently-open session id (owned by `allocator`, freed when replaced).
     var current_session_id: ?[]u8 = null;
@@ -200,8 +339,16 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                                     const prompt = session_screen.takePrompt(&ss) catch continue;
                                     defer allocator.free(prompt);
                                     if (prompt.len > 0) {
-                                        mock.runScripted(sp, id, prompt, std.time.milliTimestamp()) catch |e| {
-                                            std.log.warn("mock run failed: {s}", .{@errorName(e)});
+                                        const backend = pickBackend(
+                                            &reg,
+                                            &mock_adapter,
+                                            &claude_a,
+                                            sp,
+                                            allocator,
+                                            id,
+                                        );
+                                        backend.runTurn(sp, id, prompt) catch |e| {
+                                            std.log.warn("agent run failed: {s}", .{@errorName(e)});
                                         };
                                     }
                                 }
@@ -223,7 +370,15 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
 
         switch (route) {
             .dashboard => {
-                const data = dashboard.compute(fa, sp, capitalizeOwned(fa, user_name) catch user_name) catch continue;
+                const display = if (cfg.defaults.user.display_name.len > 0)
+                    cfg.defaults.user.display_name
+                else
+                    capitalizeOwned(fa, user_name) catch user_name;
+                const initials = if (cfg.defaults.user.initials.len > 0)
+                    cfg.defaults.user.initials
+                else
+                    dashboard.initialsOf(fa, display) catch "?";
+                const data = dashboard.compute(fa, sp, display, initials) catch continue;
                 dashboard.render(fa, root, cfg, p, data) catch {};
             },
             .new_session => {
@@ -246,6 +401,32 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
 
         try vx.render(tty.writer());
     }
+}
+
+/// Resolve the appropriate backend for the current session. Reads the
+/// session from disk (cheap — same path used by render) and picks:
+/// - "claude" → real adapter, if registry says the binary is installed.
+/// - "mock" or anything else → mock adapter.
+fn pickBackend(
+    reg: *registry_mod.Registry,
+    mock_a: *mock.Adapter,
+    claude_a: *claude_adapter.Adapter,
+    sp: state.StateProvider,
+    gpa: std.mem.Allocator,
+    session_id: []const u8,
+) runner.Backend {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const session = sp.getSession(a, session_id) catch return mock_a.backend();
+    const s = session orelse return mock_a.backend();
+    if (std.mem.eql(u8, s.backend, "claude")) {
+        const avail = reg.probe("claude") catch {
+            return mock_a.backend();
+        };
+        if (avail.installed) return claude_a.backend();
+    }
+    return mock_a.backend();
 }
 
 fn firstRunningSessionId(allocator: std.mem.Allocator, sp: state.StateProvider) !?[]u8 {

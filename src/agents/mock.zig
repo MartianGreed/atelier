@@ -1,18 +1,16 @@
 //! Scripted mock backend — emits a fixed sequence of log entries in
-//! response to a prompt. Good enough to exercise the Session Detail UI
-//! without any network or real CLI spawn. Replaced by `claude.zig` /
-//! `codex.zig` in M7+.
+//! response to a prompt. Exposed via the `Backend` vtable so screens
+//! can dispatch to it without knowing it isn't real. Good enough to
+//! exercise the Session Detail UI without any network or real CLI spawn.
 
 const std = @import("std");
 const state = @import("../state.zig");
+const runner = @import("runner.zig");
 
 pub const Script = struct {
     kind: state.LogKind,
     content: []const u8,
     meta: []const u8 = "",
-    /// Simulated delay from the previous step (milliseconds), used so
-    /// timestamps in the log feel organic even when we emit the whole script
-    /// synchronously.
     delta_ms: i64 = 1000,
 };
 
@@ -21,6 +19,36 @@ pub const default_script: [4]Script = .{
     .{ .kind = .tool, .content = "rg -n 'fn main' src/", .meta = "search", .delta_ms = 600 },
     .{ .kind = .agent, .content = "Here's a first pass. Let me know if you want me to adjust scope or style.", .meta = "assistant_message", .delta_ms = 1200 },
     .{ .kind = .complete, .content = "Turn complete.", .meta = "task complete", .delta_ms = 400 },
+};
+
+pub const Adapter = struct {
+    gpa: std.mem.Allocator,
+
+    pub fn init(gpa: std.mem.Allocator) Adapter {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn backend(self: *Adapter) runner.Backend {
+        return .{ .ptr = self, .vt = &vtable };
+    }
+
+    const vtable: runner.Backend.VTable = .{
+        .runTurn = runTurnImpl,
+        .name = nameImpl,
+    };
+
+    fn nameImpl(_: *anyopaque) []const u8 {
+        return "mock";
+    }
+
+    fn runTurnImpl(
+        _: *anyopaque,
+        sp: state.StateProvider,
+        session_id: []const u8,
+        prompt: []const u8,
+    ) anyerror!void {
+        try runScripted(sp, session_id, prompt, std.time.milliTimestamp());
+    }
 };
 
 /// Append the default scripted reply to a session via the provider. Caller

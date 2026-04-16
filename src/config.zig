@@ -56,9 +56,15 @@ pub const Terminal = struct {
     fps: u16 = 30,
 };
 
+pub const UserInfo = struct {
+    display_name: []const u8 = "",
+    initials: []const u8 = "",
+};
+
 pub const Defaults = struct {
     model: []const u8 = "opus-4.6",
     project_dir: []const u8 = "~/code",
+    user: UserInfo = .{},
 };
 
 pub const Config = struct {
@@ -193,6 +199,15 @@ fn applyDefaults(a: std.mem.Allocator, d: *Defaults, v: yaml.Yaml.Value) !void {
     if (m.get("project_dir")) |x| if (x.asScalar()) |s| {
         d.project_dir = try a.dupe(u8, s);
     };
+    if (m.get("user")) |v_user| {
+        const um = v_user.asMap() orelse return;
+        if (um.get("display_name")) |x| if (x.asScalar()) |s| {
+            d.user.display_name = try a.dupe(u8, s);
+        };
+        if (um.get("initials")) |x| if (x.asScalar()) |s| {
+            d.user.initials = try a.dupe(u8, s);
+        };
+    }
 }
 
 fn applyTerminal(t: *Terminal, v: yaml.Yaml.Value) !void {
