@@ -2,6 +2,11 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const theme = @import("theme.zig");
 const config = @import("config.zig");
+const state = @import("state.zig");
+const dashboard = @import("screens/dashboard.zig");
+const new_session = @import("screens/new_session.zig");
+const session_screen = @import("screens/session.zig");
+const mock = @import("agents/mock.zig");
 
 pub const std_options: std.Options = .{
     .log_level = .warn,
@@ -9,6 +14,8 @@ pub const std_options: std.Options = .{
 
 test {
     std.testing.refAllDecls(config);
+    std.testing.refAllDecls(state);
+    std.testing.refAllDecls(dashboard);
 }
 
 const Event = union(enum) {
@@ -17,6 +24,8 @@ const Event = union(enum) {
     focus_in,
     focus_out,
 };
+
+const Route = enum { dashboard, new_session, session };
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
@@ -29,6 +38,9 @@ pub fn main() !void {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "config")) {
         return runConfigSubcommand(allocator, args[2..]);
     }
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "state")) {
+        return runStateSubcommand(allocator, args[2..]);
+    }
 
     var cfg = config.load(allocator) catch |err| {
         std.debug.print("atelier: failed to load config: {s}\n", .{@errorName(err)});
@@ -36,7 +48,16 @@ pub fn main() !void {
     };
     defer cfg.deinit();
 
-    try runTui(allocator, &cfg);
+    const paths = try config.resolveConfigPath(allocator);
+    defer allocator.free(paths.full);
+    defer allocator.free(paths.dir);
+
+    var jp = try state.JsonProvider.init(allocator, paths.dir);
+    defer jp.deinit();
+    try jp.ensureSeeded();
+    const provider = jp.provider();
+
+    try runTui(allocator, &cfg, provider);
 }
 
 fn runConfigSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void {
@@ -66,7 +87,28 @@ fn runConfigSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void
     std.debug.print("unknown subcommand: {s}\n", .{args[0]});
 }
 
-fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config) !void {
+fn runStateSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void {
+    if (args.len == 0 or !std.mem.eql(u8, args[0], "check")) {
+        std.debug.print("usage: atelier state check\n", .{});
+        return;
+    }
+    const paths = try config.resolveConfigPath(allocator);
+    defer allocator.free(paths.full);
+    defer allocator.free(paths.dir);
+    var jp = try state.JsonProvider.init(allocator, paths.dir);
+    defer jp.deinit();
+    try jp.ensureSeeded();
+    const sp = jp.provider();
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const projects = try sp.listProjects(a);
+    const sessions = try sp.listSessions(a, null);
+    std.debug.print("ok: {d} projects, {d} sessions\n", .{ projects.len, sessions.len });
+}
+
+fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.StateProvider) !void {
     var tty_buffer: [4096]u8 = undefined;
     var tty = try vaxis.Tty.init(&tty_buffer);
     defer tty.deinit();
@@ -83,99 +125,144 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config) !void {
     try vx.queryTerminal(tty.writer(), 1 * std.time.ns_per_s);
 
     const p = theme.default;
+    const user_name = std.posix.getenv("USER") orelse "user";
+
+    var route: Route = .dashboard;
+    var ns = new_session.State.init(allocator);
+    defer ns.deinit();
+    var ss = session_screen.State.init(allocator);
+    defer ss.deinit();
+
+    // Currently-open session id (owned by `allocator`, freed when replaced).
+    var current_session_id: ?[]u8 = null;
+    defer if (current_session_id) |id| allocator.free(id);
 
     while (true) {
         const event = loop.nextEvent();
         switch (event) {
             .key_press => |key| {
-                if (cfg.lookup(.dashboard, key)) |action| switch (action) {
+                // Global bindings always win first.
+                if (cfg.lookup(.global, key)) |action| switch (action) {
                     .quit => break,
+                    .new_session => {
+                        ns.reset();
+                        route = .new_session;
+                        continue;
+                    },
                     else => {},
                 };
+
+                switch (route) {
+                    .dashboard => {
+                        if (cfg.lookup(.dashboard, key)) |action| switch (action) {
+                            .open_item => {
+                                // Open the first running session for now.
+                                if (try firstRunningSessionId(allocator, sp)) |id| {
+                                    if (current_session_id) |old| allocator.free(old);
+                                    current_session_id = id;
+                                    ss.reset();
+                                    route = .session;
+                                }
+                            },
+                            else => {},
+                        };
+                    },
+                    .new_session => {
+                        const r = new_session.handleKey(&ns, key) catch continue;
+                        switch (r.outcome) {
+                            .none => {},
+                            .cancel => route = .dashboard,
+                            .submit => {
+                                var arena = std.heap.ArenaAllocator.init(allocator);
+                                defer arena.deinit();
+                                const session = new_session.buildSession(arena.allocator(), &ns) catch {
+                                    route = .dashboard;
+                                    continue;
+                                };
+                                sp.createSession(session) catch {
+                                    route = .dashboard;
+                                    continue;
+                                };
+                                if (current_session_id) |old| allocator.free(old);
+                                current_session_id = allocator.dupe(u8, session.id) catch null;
+                                ss.reset();
+                                route = .session;
+                            },
+                        }
+                    },
+                    .session => {
+                        const r = session_screen.handleKey(&ss, key, cfg) catch continue;
+                        switch (r) {
+                            .none => {},
+                            .back => route = .dashboard,
+                            .submit => {
+                                if (current_session_id) |id| {
+                                    const prompt = session_screen.takePrompt(&ss) catch continue;
+                                    defer allocator.free(prompt);
+                                    if (prompt.len > 0) {
+                                        mock.runScripted(sp, id, prompt, std.time.milliTimestamp()) catch |e| {
+                                            std.log.warn("mock run failed: {s}", .{@errorName(e)});
+                                        };
+                                    }
+                                }
+                            },
+                        }
+                    },
+                }
             },
             .winsize => |ws| try vx.resize(allocator, tty.writer(), ws),
             else => {},
         }
 
+        var frame = std.heap.ArenaAllocator.init(allocator);
+        defer frame.deinit();
+        const fa = frame.allocator();
+
         const root = vx.window();
         root.clear();
-        root.fill(.{ .style = .{ .bg = p.bg } });
 
-        drawTopbar(root, p);
-        drawBody(root, p);
-        drawFooter(root, p, cfg);
+        switch (route) {
+            .dashboard => {
+                const data = dashboard.compute(fa, sp, capitalizeOwned(fa, user_name) catch user_name) catch continue;
+                dashboard.render(fa, root, cfg, p, data) catch {};
+            },
+            .new_session => {
+                new_session.render(root, cfg, p, &ns);
+            },
+            .session => {
+                if (current_session_id) |id| {
+                    const maybe = sp.getSession(fa, id) catch null;
+                    if (maybe) |sess| {
+                        const projects = sp.listProjects(fa) catch &.{};
+                        session_screen.render(root, cfg, p, &ss, sess, projects);
+                    } else {
+                        route = .dashboard;
+                    }
+                } else {
+                    route = .dashboard;
+                }
+            },
+        }
 
         try vx.render(tty.writer());
     }
 }
 
-fn drawTopbar(root: vaxis.Window, p: theme.Palette) void {
-    const bar = root.child(.{ .height = 2 });
-    bar.fill(.{ .style = .{ .bg = p.bg } });
-
-    const left_segs = [_]vaxis.Segment{
-        .{ .text = "● ", .style = .{ .fg = p.text, .bg = p.bg, .bold = true } },
-        .{ .text = "atelier", .style = .{ .fg = p.text, .bg = p.bg, .bold = true } },
-        .{ .text = "  ·  ", .style = .{ .fg = p.border, .bg = p.bg } },
-        .{ .text = "agents", .style = .{ .fg = p.muted, .bg = p.bg } },
-    };
-    _ = bar.print(&left_segs, .{ .col_offset = 2, .row_offset = 0 });
-
-    const border_row = bar.child(.{ .y_off = 1, .height = 1 });
-    var col: u16 = 0;
-    while (col < border_row.width) : (col += 1) {
-        border_row.writeCell(col, 0, .{
-            .char = .{ .grapheme = "─", .width = 1 },
-            .style = .{ .fg = p.border, .bg = p.bg },
-        });
+fn firstRunningSessionId(allocator: std.mem.Allocator, sp: state.StateProvider) !?[]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const sessions = try sp.listSessions(arena.allocator(), null);
+    for (sessions) |s| {
+        if (s.status == .running) return try allocator.dupe(u8, s.id);
     }
-}
-
-fn drawBody(root: vaxis.Window, p: theme.Palette) void {
-    const body_height: u16 = if (root.height > 3) root.height - 3 else 0;
-    const body = root.child(.{ .y_off = 2, .height = body_height });
-    body.fill(.{ .style = .{ .bg = p.bg } });
-
-    const title = [_]vaxis.Segment{
-        .{ .text = "hello atelier", .style = .{ .fg = p.text, .bg = p.bg, .bold = true } },
-    };
-    const title_w: u16 = 13;
-    const tx: u16 = if (body.width > title_w) (body.width - title_w) / 2 else 0;
-    const ty: u16 = body.height / 2;
-    _ = body.print(&title, .{ .col_offset = tx, .row_offset = ty });
-
-    const hint = [_]vaxis.Segment{
-        .{ .text = "press q to quit", .style = .{ .fg = p.dim, .bg = p.bg } },
-    };
-    const hint_w: u16 = 15;
-    const hx: u16 = if (body.width > hint_w) (body.width - hint_w) / 2 else 0;
-    _ = body.print(&hint, .{ .col_offset = hx, .row_offset = ty + 2 });
-}
-
-fn drawFooter(root: vaxis.Window, p: theme.Palette, cfg: *const config.Config) void {
-    const y_off: i17 = if (root.height > 0) @intCast(root.height - 1) else 0;
-    const foot = root.child(.{ .y_off = y_off, .height = 1 });
-    foot.fill(.{ .style = .{ .bg = p.bg } });
-
-    // Show first binding for `quit` so users see live keymap.
-    const quit_key = firstDisplayFor(cfg.global, .quit) orelse "q";
-    var quit_buf: [32]u8 = undefined;
-    const quit_label = std.fmt.bufPrint(&quit_buf, "{s} quit", .{quit_key}) catch "q quit";
-    const left = [_]vaxis.Segment{
-        .{ .text = quit_label, .style = .{ .fg = p.dim, .bg = p.bg } },
-    };
-    _ = foot.print(&left, .{ .col_offset = 2, .row_offset = 0 });
-
-    const right = [_]vaxis.Segment{
-        .{ .text = "● ", .style = .{ .fg = p.live, .bg = p.bg } },
-        .{ .text = "bootstrap", .style = .{ .fg = p.dim, .bg = p.bg } },
-    };
-    const right_w: u16 = 11;
-    const x: u16 = if (foot.width > right_w + 2) foot.width - right_w - 2 else 0;
-    _ = foot.print(&right, .{ .col_offset = x, .row_offset = 0 });
-}
-
-fn firstDisplayFor(bindings: []const config.Binding, action: config.Action) ?[]const u8 {
-    for (bindings) |b| if (b.action == action) return b.display;
+    if (sessions.len > 0) return try allocator.dupe(u8, sessions[0].id);
     return null;
+}
+
+fn capitalizeOwned(a: std.mem.Allocator, name: []const u8) ![]const u8 {
+    if (name.len == 0) return a.dupe(u8, "");
+    const buf = try a.alloc(u8, name.len);
+    buf[0] = std.ascii.toUpper(name[0]);
+    @memcpy(buf[1..], name[1..]);
+    return buf;
 }
