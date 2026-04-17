@@ -543,7 +543,7 @@ fn drawTimeline(a: std.mem.Allocator, tl: vaxis.Window, p: theme.Palette, s: *St
     if (content_w < 10) return;
 
     const viewport_h = tl.height -| 4;
-    const total_h = timelineContentHeight(entries, content_w);
+    const total_h = try timelineContentHeight(a, entries, content_w);
     clampTimelineScrollRows(&s.scroll, total_h, viewport_h);
     const viewport = timelineViewport(total_h, viewport_h, s.scroll);
     if (entries.len > 1 and tl.width > tabs_w + 16) {
@@ -562,7 +562,7 @@ fn drawTimeline(a: std.mem.Allocator, tl: vaxis.Window, p: theme.Palette, s: *St
     const viewport_win = tl.child(.{ .y_off = 4, .height = viewport_h });
     var row: u16 = 0;
     for (entries, 0..) |entry, i| {
-        const block_h: u16 = heightOf(entry, content_w);
+        const block_h: u16 = try heightOf(a, entry, content_w);
         const block_start = row;
         const block_end = block_start +| block_h;
         if (block_end > viewport.top and block_start < viewport.bottom) {
@@ -619,10 +619,10 @@ const TimelineViewport = struct {
     max_scroll: u16,
 };
 
-fn timelineContentHeight(entries: []const state.LogEntry, content_w: u16) u16 {
+fn timelineContentHeight(a: std.mem.Allocator, entries: []const state.LogEntry, content_w: u16) !u16 {
     var total: u16 = 0;
     for (entries, 0..) |entry, i| {
-        total +|= heightOf(entry, content_w);
+        total +|= try heightOf(a, entry, content_w);
         if (i + 1 < entries.len) total +|= 1;
     }
     return total;
@@ -663,35 +663,13 @@ fn timelineGutter() TimelineGutter {
     };
 }
 
-fn heightOf(entry: state.LogEntry, w: u16) u16 {
+fn heightOf(a: std.mem.Allocator, entry: state.LogEntry, w: u16) !u16 {
     // 1 line label + wrapped content lines
     const body_w: u16 = if (entry.kind == .reasoning) w else w -| 6;
-    const wrapped = wrappedLineCount(entry.content, body_w);
+    const wrapped = try markdownLineCount(a, entry.content, body_w);
     if (entry.kind == .reasoning) return 1 + wrapped;
     const body_h: u16 = @max(@as(u16, 4), wrapped + 2);
     return 1 + body_h;
-}
-
-fn wrappedLineCount(text: []const u8, width: u16) u16 {
-    const safe_w: usize = @intCast(@max(@as(u16, 1), width));
-    var total: usize = 0;
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |line| {
-        const cols = utf8ColumnCount(line);
-        total += @max(@as(usize, 1), (cols + safe_w - 1) / safe_w);
-    }
-    return @intCast(@min(total, std.math.maxInt(u16)));
-}
-
-fn utf8ColumnCount(text: []const u8) usize {
-    var cols: usize = 0;
-    var i: usize = 0;
-    while (i < text.len) {
-        const step: usize = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-        i += if (i + step <= text.len) step else 1;
-        cols += 1;
-    }
-    return cols;
 }
 
 const TimelineVisual = struct {
@@ -775,7 +753,7 @@ fn drawTimelineEntry(a: std.mem.Allocator, tl: vaxis.Window, p: theme.Palette, y
     };
     widgets.printLeft(tl, y, gutter.time_col, &time_seg);
 
-    const block_h = heightOf(entry, content_w);
+    const block_h = try heightOf(a, entry, content_w);
     drawTimelineRail(tl, gutter.rail_col, y, block_h, visual.dot, p);
 
     tl.writeCell(gutter.rail_col, y, .{
@@ -827,17 +805,14 @@ fn drawTimelineEntry(a: std.mem.Allocator, tl: vaxis.Window, p: theme.Palette, y
             .bg = visual.card_bg,
             .italic = visual.italic,
         };
-        const body_text = try activityBodyText(a, entry.content);
-        const body_seg = [_]vaxis.Segment{
-            .{ .text = body_text, .style = card_style },
-        };
         const body_win = tl.child(.{
             .x_off = @intCast(body_x),
             .y_off = @intCast(body_y),
             .width = body_w,
             .height = @min(body_h, tl.height -| body_y),
         });
-        _ = body_win.print(&body_seg, .{ .wrap = .grapheme });
+        const lines = try renderMarkdownLines(a, entry.content, body_w);
+        drawMarkdownLines(body_win, p, visual, card_style, lines);
     }
 }
 
@@ -858,26 +833,280 @@ fn drawTimelineRail(tl: vaxis.Window, col: u16, y: u16, block_h: u16, dot: theme
     }
 }
 
-fn activityBodyText(a: std.mem.Allocator, text: []const u8) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    if (std.mem.startsWith(u8, text, "- ")) {
-        try out.appendSlice(a, "• ");
-        try appendWithoutMarkdownBold(a, &out, text[2..]);
-    } else {
-        try appendWithoutMarkdownBold(a, &out, text);
+const MarkdownKind = enum {
+    normal,
+    heading1,
+    heading2,
+    heading3,
+    list,
+    code,
+    rule,
+    blank,
+};
+
+const MarkdownLine = struct {
+    text: []const u8,
+    kind: MarkdownKind,
+};
+
+const WrapChunk = struct {
+    text: []const u8,
+    consumed: usize,
+};
+
+fn renderMarkdownLines(a: std.mem.Allocator, text: []const u8, width: u16) ![]MarkdownLine {
+    var out: std.ArrayList(MarkdownLine) = .empty;
+    const safe_w = @max(@as(u16, 1), width);
+    var in_code = false;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimRight(u8, raw_line, "\r");
+        const trimmed = std.mem.trim(u8, line, " \t");
+
+        if (std.mem.startsWith(u8, trimmed, "```")) {
+            in_code = !in_code;
+            continue;
+        }
+
+        if (in_code) {
+            try appendWrappedMarkdownLine(a, &out, line, .code, safe_w, 0, true);
+            continue;
+        }
+
+        if (trimmed.len == 0) {
+            try appendBlankMarkdownLine(a, &out);
+            continue;
+        }
+
+        if (isMarkdownRule(trimmed)) {
+            try out.append(a, .{ .text = try repeatText(a, "─", safe_w), .kind = .rule });
+            continue;
+        }
+
+        if (markdownHeading(trimmed)) |heading| {
+            if (out.items.len > 0 and out.items[out.items.len - 1].kind != .blank) {
+                try appendBlankMarkdownLine(a, &out);
+            }
+            const cleaned = try cleanInlineMarkdown(a, heading.text);
+            try appendWrappedMarkdownLine(a, &out, cleaned, heading.kind, safe_w, 0, false);
+            continue;
+        }
+
+        if (markdownBullet(trimmed)) |body| {
+            const cleaned = try cleanInlineMarkdown(a, body);
+            const rendered = try std.fmt.allocPrint(a, "• {s}", .{cleaned});
+            try appendWrappedMarkdownLine(a, &out, rendered, .list, safe_w, 2, false);
+            continue;
+        }
+
+        if (markdownNumbered(trimmed)) |numbered| {
+            const cleaned = try cleanInlineMarkdown(a, numbered);
+            try appendWrappedMarkdownLine(a, &out, cleaned, .list, safe_w, 3, false);
+            continue;
+        }
+
+        const cleaned = try cleanInlineMarkdown(a, line);
+        try appendWrappedMarkdownLine(a, &out, cleaned, .normal, safe_w, 0, false);
     }
+
+    if (out.items.len == 0) {
+        try appendBlankMarkdownLine(a, &out);
+    }
+    trimTrailingBlankMarkdownLines(&out);
     return out.toOwnedSlice(a);
 }
 
-fn appendWithoutMarkdownBold(a: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+fn markdownLineCount(a: std.mem.Allocator, text: []const u8, width: u16) !u16 {
+    const lines = try renderMarkdownLines(a, text, width);
+    return @intCast(@min(lines.len, std.math.maxInt(u16)));
+}
+
+fn appendBlankMarkdownLine(a: std.mem.Allocator, out: *std.ArrayList(MarkdownLine)) !void {
+    if (out.items.len > 0 and out.items[out.items.len - 1].kind == .blank) return;
+    try out.append(a, .{ .text = "", .kind = .blank });
+}
+
+fn trimTrailingBlankMarkdownLines(out: *std.ArrayList(MarkdownLine)) void {
+    while (out.items.len > 1 and out.items[out.items.len - 1].kind == .blank) {
+        _ = out.pop();
+    }
+}
+
+fn appendWrappedMarkdownLine(
+    a: std.mem.Allocator,
+    out: *std.ArrayList(MarkdownLine),
+    text: []const u8,
+    kind: MarkdownKind,
+    width: u16,
+    continuation_indent: u16,
+    preserve_space: bool,
+) !void {
+    const safe_w = @max(@as(u16, 1), width);
+    if (text.len == 0) {
+        try out.append(a, .{ .text = "", .kind = kind });
+        return;
+    }
+
+    var rest = text;
+    var first = true;
+    while (rest.len > 0) {
+        const indent: u16 = if (!first and continuation_indent + 4 < safe_w) continuation_indent else 0;
+        const avail = safe_w - indent;
+        const chunk = nextWrapChunk(rest, avail, preserve_space);
+        const row_text = if (indent > 0)
+            try std.fmt.allocPrint(a, "{s}{s}", .{ try repeatText(a, " ", indent), chunk.text })
+        else
+            chunk.text;
+        try out.append(a, .{ .text = row_text, .kind = kind });
+        if (chunk.consumed >= rest.len) break;
+        rest = rest[chunk.consumed..];
+        if (!preserve_space) rest = std.mem.trimLeft(u8, rest, " \t");
+        first = false;
+    }
+}
+
+fn nextWrapChunk(text: []const u8, width: u16, preserve_space: bool) WrapChunk {
+    const clipped = clippedText(text, width);
+    if (clipped.len >= text.len) return .{ .text = text, .consumed = text.len };
+    if (preserve_space) return .{ .text = clipped, .consumed = clipped.len };
+
+    var split: usize = clipped.len;
+    var i = clipped.len;
+    while (i > 0) {
+        i -= 1;
+        if (clipped[i] == ' ' or clipped[i] == '\t') {
+            split = i;
+            break;
+        }
+    }
+
+    if (split == 0 or split == clipped.len) {
+        return .{ .text = std.mem.trimRight(u8, clipped, " \t"), .consumed = clipped.len };
+    }
+    return .{ .text = std.mem.trimRight(u8, clipped[0..split], " \t"), .consumed = split + 1 };
+}
+
+const MarkdownHeading = struct {
+    kind: MarkdownKind,
+    text: []const u8,
+};
+
+fn markdownHeading(trimmed: []const u8) ?MarkdownHeading {
+    if (std.mem.startsWith(u8, trimmed, "### ")) return .{ .kind = .heading3, .text = std.mem.trimLeft(u8, trimmed[4..], " \t") };
+    if (std.mem.startsWith(u8, trimmed, "## ")) return .{ .kind = .heading2, .text = std.mem.trimLeft(u8, trimmed[3..], " \t") };
+    if (std.mem.startsWith(u8, trimmed, "# ")) return .{ .kind = .heading1, .text = std.mem.trimLeft(u8, trimmed[2..], " \t") };
+    return null;
+}
+
+fn markdownBullet(trimmed: []const u8) ?[]const u8 {
+    if (trimmed.len < 3 or trimmed[1] != ' ') return null;
+    return switch (trimmed[0]) {
+        '-', '*', '+' => std.mem.trimLeft(u8, trimmed[2..], " \t"),
+        else => null,
+    };
+}
+
+fn markdownNumbered(trimmed: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < trimmed.len and std.ascii.isDigit(trimmed[i])) : (i += 1) {}
+    if (i == 0 or i + 1 >= trimmed.len or trimmed[i] != '.' or trimmed[i + 1] != ' ') return null;
+    return trimmed;
+}
+
+fn isMarkdownRule(trimmed: []const u8) bool {
+    if (trimmed.len < 3) return false;
+    for (trimmed) |c| {
+        if (c != '-') return false;
+    }
+    return true;
+}
+
+fn cleanInlineMarkdown(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < text.len) {
         if (i + 1 < text.len and text[i] == '*' and text[i + 1] == '*') {
             i += 2;
             continue;
         }
+        if (text[i] == '`') {
+            i += 1;
+            continue;
+        }
         try out.append(a, text[i]);
         i += 1;
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn repeatText(a: std.mem.Allocator, text: []const u8, count: u16) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: u16 = 0;
+    while (i < count) : (i += 1) {
+        try out.appendSlice(a, text);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn drawMarkdownLines(
+    win: vaxis.Window,
+    p: theme.Palette,
+    visual: TimelineVisual,
+    base_style: vaxis.Cell.Style,
+    lines: []const MarkdownLine,
+) void {
+    for (lines, 0..) |line, idx| {
+        if (idx >= win.height) break;
+        const row: u16 = @intCast(idx);
+        const style = markdownStyle(p, visual, base_style, line.kind);
+        if (line.kind == .code) fillMarkdownRow(win, row, style.bg);
+        const seg = [_]vaxis.Segment{.{ .text = line.text, .style = style }};
+        widgets.printLeft(win, row, 0, &seg);
+    }
+}
+
+fn markdownStyle(p: theme.Palette, visual: TimelineVisual, base: vaxis.Cell.Style, kind: MarkdownKind) vaxis.Cell.Style {
+    return switch (kind) {
+        .heading1, .heading2 => .{
+            .fg = p.text,
+            .bg = visual.card_bg,
+            .bold = true,
+        },
+        .heading3 => .{
+            .fg = visual.label_fg,
+            .bg = visual.card_bg,
+            .bold = true,
+        },
+        .list => .{
+            .fg = visual.body_fg,
+            .bg = visual.card_bg,
+            .italic = visual.italic,
+        },
+        .code => .{
+            .fg = p.text,
+            .bg = p.bg,
+        },
+        .rule => .{
+            .fg = p.border,
+            .bg = visual.card_bg,
+        },
+        .blank => .{
+            .fg = visual.body_fg,
+            .bg = visual.card_bg,
+        },
+        .normal => base,
+    };
+}
+
+fn fillMarkdownRow(win: vaxis.Window, row: u16, bg: theme.Color) void {
+    if (row >= win.height) return;
+    var x: u16 = 0;
+    while (x < win.width) : (x += 1) {
+        win.writeCell(x, row, .{
+            .char = .{ .grapheme = " ", .width = 1 },
+            .style = .{ .bg = bg },
+        });
     }
 }
 
@@ -1232,13 +1461,16 @@ test "clippedText respects requested width" {
 }
 
 test "timeline framed entries reserve enough card height" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     const entry: state.LogEntry = .{
         .timestamp_ms = 0,
         .kind = .user,
         .content = "short",
         .meta = "",
     };
-    try std.testing.expect(heightOf(entry, 80) >= 4);
+    try std.testing.expect(try heightOf(a, entry, 80) >= 4);
 
     const reasoning: state.LogEntry = .{
         .timestamp_ms = 0,
@@ -1246,10 +1478,13 @@ test "timeline framed entries reserve enough card height" {
         .content = "short",
         .meta = "",
     };
-    try std.testing.expectEqual(@as(u16, 2), heightOf(reasoning, 80));
+    try std.testing.expectEqual(@as(u16, 2), try heightOf(a, reasoning, 80));
 }
 
 test "timeline height accounts for explicit multiline content" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     const single: state.LogEntry = .{
         .timestamp_ms = 0,
         .kind = .agent,
@@ -1263,8 +1498,8 @@ test "timeline height accounts for explicit multiline content" {
         .meta = "",
     };
 
-    try std.testing.expectEqual(@as(u16, 3), wrappedLineCount("one\ntwo\nthree", 80));
-    try std.testing.expect(heightOf(multi, 80) > heightOf(single, 80));
+    try std.testing.expectEqual(@as(u16, 3), try markdownLineCount(a, "one\ntwo\nthree", 80));
+    try std.testing.expect(try heightOf(a, multi, 80) > try heightOf(a, single, 80));
 }
 
 test "timelineViewport is anchored to latest rendered rows" {
@@ -1277,7 +1512,7 @@ test "timelineViewport is anchored to latest rendered rows" {
         .{ .timestamp_ms = 2, .kind = .agent, .content = "third", .meta = "" },
     };
     const entries = try timelineEntries(a, &log);
-    const total_h = timelineContentHeight(entries, 80);
+    const total_h = try timelineContentHeight(a, entries, 80);
 
     const latest = timelineViewport(total_h, 5, 0);
     try std.testing.expectEqual(total_h, latest.bottom);
@@ -1304,7 +1539,7 @@ test "timelineViewport scrolls within one tall grouped agent message" {
     const entries = try timelineEntries(a, &log);
     try std.testing.expectEqual(@as(usize, 1), entries.len);
 
-    const block_h = heightOf(entries[0], 80);
+    const block_h = try heightOf(a, entries[0], 80);
     const latest = timelineViewport(block_h, 5, 0);
     const older = timelineViewport(block_h, 5, timeline_scroll_step);
 
@@ -1314,11 +1549,61 @@ test "timelineViewport scrolls within one tall grouped agent message" {
     try std.testing.expect(older.top < block_h and older.bottom > 0);
 }
 
-test "activityBodyText cleans simple markdown markers" {
-    const a = std.testing.allocator;
-    const body = try activityBodyText(a, "- **3 screens**: Dashboard and Session");
-    defer a.free(body);
-    try std.testing.expectEqualStrings("• 3 screens: Dashboard and Session", body);
+test "renderMarkdownLines formats headings lists and inline markers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lines = try renderMarkdownLines(a,
+        \\## Atelier
+        \\- **3 screens**: `Dashboard` and Session
+    , 80);
+
+    try std.testing.expectEqual(@as(usize, 2), lines.len);
+    try std.testing.expectEqual(.heading2, lines[0].kind);
+    try std.testing.expectEqual(.list, lines[1].kind);
+    try std.testing.expectEqualStrings("Atelier", lines[0].text);
+    try std.testing.expectEqualStrings("• 3 screens: Dashboard and Session", lines[1].text);
+}
+
+test "renderMarkdownLines preserves fenced code indentation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lines = try renderMarkdownLines(a,
+        \\```zig
+        \\    const x = 1;
+        \\```
+    , 80);
+
+    try std.testing.expectEqual(@as(usize, 1), lines.len);
+    try std.testing.expectEqual(.code, lines[0].kind);
+    try std.testing.expectEqualStrings("    const x = 1;", lines[0].text);
+}
+
+test "timeline height uses markdown rendered rows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const entry: state.LogEntry = .{
+        .timestamp_ms = 0,
+        .kind = .agent,
+        .content =
+        \\# Title
+        \\
+        \\A paragraph that wraps into more than one rendered line when the message body is narrow.
+        \\```zig
+        \\    const value = "kept";
+        \\```
+        ,
+        .meta = "",
+    };
+
+    const rendered = try renderMarkdownLines(a, entry.content, 24);
+    try std.testing.expect(rendered.len >= 5);
+    try std.testing.expect(try heightOf(a, entry, 30) >= rendered.len + 3);
 }
 
 test "visibleTimelineEntries hides turn-complete noise" {
