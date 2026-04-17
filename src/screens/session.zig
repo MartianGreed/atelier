@@ -564,16 +564,14 @@ fn drawTimeline(a: std.mem.Allocator, tl: vaxis.Window, p: theme.Palette, s: *St
     for (entries, 0..) |entry, i| {
         const block_h: u16 = try heightOf(a, entry, content_w);
         const block_start = row;
-        const block_end = block_start +| block_h;
-        if (block_end > viewport.top and block_start < viewport.bottom) {
-            const y_off: i32 = @as(i32, block_start) - @as(i32, viewport.top);
+        if (timelineEntryVisibility(block_start, block_h, viewport)) |vis| {
             const entry_win = viewport_win.child(.{
-                .y_off = @intCast(y_off),
-                .height = block_h,
+                .y_off = @intCast(vis.draw_y),
+                .height = vis.height,
             });
-            try drawTimelineEntry(a, entry_win, p, 0, gutter, content_w, session.backend, entry);
+            try drawTimelineEntry(a, entry_win, p, vis.clip_top, gutter, content_w, session.backend, entry);
         }
-        row = block_end;
+        row +|= block_h;
         if (i + 1 < entries.len) row +|= 1;
     }
 }
@@ -619,6 +617,12 @@ const TimelineViewport = struct {
     max_scroll: u16,
 };
 
+const VisibleTimelineEntry = struct {
+    draw_y: u16,
+    clip_top: u16,
+    height: u16,
+};
+
 fn timelineContentHeight(a: std.mem.Allocator, entries: []const state.LogEntry, content_w: u16) !u16 {
     var total: u16 = 0;
     for (entries, 0..) |entry, i| {
@@ -644,6 +648,19 @@ fn timelineViewport(total_h: u16, viewport_h: u16, scroll_from_bottom: u16) Time
         .bottom = bottom,
         .total = total_h,
         .max_scroll = max_scroll,
+    };
+}
+
+fn timelineEntryVisibility(block_start: u16, block_h: u16, viewport: TimelineViewport) ?VisibleTimelineEntry {
+    if (block_h == 0 or viewport.bottom <= viewport.top) return null;
+    const block_end = block_start +| block_h;
+    const visible_top = @max(block_start, viewport.top);
+    const visible_bottom = @min(block_end, viewport.bottom);
+    if (visible_top >= visible_bottom) return null;
+    return .{
+        .draw_y = visible_top - viewport.top,
+        .clip_top = visible_top - block_start,
+        .height = visible_bottom - visible_top,
     };
 }
 
@@ -744,93 +761,150 @@ fn timelineLabel(kind: state.LogKind, backend: []const u8) []const u8 {
     };
 }
 
-fn drawTimelineEntry(a: std.mem.Allocator, tl: vaxis.Window, p: theme.Palette, y: u16, gutter: TimelineGutter, content_w: u16, backend: []const u8, entry: state.LogEntry) !void {
-    if (y >= tl.height) return;
+fn drawTimelineEntry(a: std.mem.Allocator, tl: vaxis.Window, p: theme.Palette, clip_top: u16, gutter: TimelineGutter, content_w: u16, backend: []const u8, entry: state.LogEntry) !void {
+    if (tl.height == 0) return;
     const visual = timelineVisual(p, entry.kind);
-    const time_text = try formatTimeOfDay(a, entry.timestamp_ms);
-    const time_seg = [_]vaxis.Segment{
-        .{ .text = time_text, .style = .{ .fg = p.dim, .bg = p.bg } },
-    };
-    widgets.printLeft(tl, y, gutter.time_col, &time_seg);
-
     const block_h = try heightOf(a, entry, content_w);
-    drawTimelineRail(tl, gutter.rail_col, y, block_h, visual.dot, p);
+    drawTimelineRail(tl, gutter.rail_col, clip_top, block_h, visual.dot, p);
 
-    tl.writeCell(gutter.rail_col, y, .{
-        .char = .{ .grapheme = "●", .width = 1 },
-        .style = .{ .fg = visual.dot, .bg = p.bg },
-    });
-
-    const label = timelineLabel(entry.kind, backend);
-    const label_seg = [_]vaxis.Segment{
-        .{ .text = label, .style = .{ .fg = visual.label_fg, .bg = p.bg, .bold = true } },
-    };
-    widgets.printLeft(tl, y, gutter.content_x, &label_seg);
-
-    if (entry.meta.len > 0) {
-        const meta_seg = [_]vaxis.Segment{
-            .{ .text = "  · ", .style = .{ .fg = p.border, .bg = p.bg } },
-            .{ .text = entry.meta, .style = .{ .fg = p.dim, .bg = p.bg } },
+    if (visibleEntryRow(0, clip_top, tl.height)) |label_row| {
+        const time_text = try formatTimeOfDay(a, entry.timestamp_ms);
+        const time_seg = [_]vaxis.Segment{
+            .{ .text = time_text, .style = .{ .fg = p.dim, .bg = p.bg } },
         };
-        widgets.printLeft(tl, y, gutter.content_x + @as(u16, @intCast(label.len)), &meta_seg);
+        widgets.printLeft(tl, label_row, gutter.time_col, &time_seg);
+
+        tl.writeCell(gutter.rail_col, label_row, .{
+            .char = .{ .grapheme = "●", .width = 1 },
+            .style = .{ .fg = visual.dot, .bg = p.bg },
+        });
+
+        const label = timelineLabel(entry.kind, backend);
+        const label_seg = [_]vaxis.Segment{
+            .{ .text = label, .style = .{ .fg = visual.label_fg, .bg = p.bg, .bold = true } },
+        };
+        widgets.printLeft(tl, label_row, gutter.content_x, &label_seg);
+
+        if (entry.meta.len > 0) {
+            const meta_seg = [_]vaxis.Segment{
+                .{ .text = "  · ", .style = .{ .fg = p.border, .bg = p.bg } },
+                .{ .text = entry.meta, .style = .{ .fg = p.dim, .bg = p.bg } },
+            };
+            widgets.printLeft(tl, label_row, gutter.content_x + @as(u16, @intCast(label.len)), &meta_seg);
+        }
     }
 
-    if (y + 1 < tl.height) {
-        const desired_card_h = block_h -| 1;
-        const max_card_h = tl.height -| (y + 1);
-        const card_h: u16 = if (visual.boxed) @min(desired_card_h, max_card_h) else 0;
-        if (visual.boxed) {
+    const card_top: u16 = 1;
+    const full_card_h: u16 = block_h -| card_top;
+    if (visual.boxed and full_card_h > 0) {
+        if (visibleSubrange(card_top, full_card_h, clip_top, tl.height)) |card_vis| {
             const card = tl.child(.{
                 .x_off = @intCast(gutter.content_x),
-                .y_off = @intCast(y + 1),
+                .y_off = @intCast(card_vis.draw_y),
                 .width = content_w,
-                .height = card_h,
+                .height = card_vis.height,
             });
             widgets.fillBg(card, visual.card_bg);
-            widgets.roundedBorder(card, visual.border, visual.card_bg);
-            if (card_h > 2) {
-                card.writeCell(1, 1, .{
+            drawClippedCardBorder(card, card_vis.clip_top, full_card_h, visual.border, visual.card_bg);
+            if (full_card_h > 2 and card_vis.clip_top <= 1 and card_vis.clip_top + card_vis.height > 1 and card.width > 1) {
+                card.writeCell(1, 1 - card_vis.clip_top, .{
                     .char = .{ .grapheme = "▌", .width = 1 },
                     .style = .{ .fg = visual.dot, .bg = visual.card_bg },
                 });
             }
         }
-        const body_y: u16 = if (visual.boxed) y + 2 else y + 1;
-        const body_x: u16 = if (visual.boxed) gutter.content_x + 3 else gutter.content_x;
-        const body_w: u16 = if (visual.boxed) content_w -| 6 else content_w;
-        const body_h: u16 = if (visual.boxed) card_h -| 2 else block_h -| 1;
-        if (body_y >= tl.height or body_w == 0 or body_h == 0) return;
-        const card_style: vaxis.Cell.Style = .{
-            .fg = visual.body_fg,
-            .bg = visual.card_bg,
-            .italic = visual.italic,
-        };
+    }
+
+    const body_top: u16 = if (visual.boxed) 2 else 1;
+    const body_x: u16 = if (visual.boxed) gutter.content_x + 3 else gutter.content_x;
+    const body_w: u16 = if (visual.boxed) content_w -| 6 else content_w;
+    const body_h: u16 = if (visual.boxed) block_h -| 3 else block_h -| 1;
+    if (body_w == 0 or body_h == 0) return;
+
+    if (visibleSubrange(body_top, body_h, clip_top, tl.height)) |body_vis| {
+        const card_style: vaxis.Cell.Style = .{ .fg = visual.body_fg, .bg = visual.card_bg, .italic = visual.italic };
         const body_win = tl.child(.{
             .x_off = @intCast(body_x),
-            .y_off = @intCast(body_y),
+            .y_off = @intCast(body_vis.draw_y),
             .width = body_w,
-            .height = @min(body_h, tl.height -| body_y),
+            .height = body_vis.height,
         });
         const lines = try renderMarkdownLines(a, entry.content, body_w);
-        drawMarkdownLines(body_win, p, visual, card_style, lines);
+        drawMarkdownLinesFrom(body_win, p, visual, card_style, lines, body_vis.clip_top);
     }
 }
 
-fn drawTimelineRail(tl: vaxis.Window, col: u16, y: u16, block_h: u16, dot: theme.Color, p: theme.Palette) void {
-    var row = y + 1;
-    const end = @min(tl.height, y + block_h + 1);
-    while (row < end) : (row += 1) {
-        tl.writeCell(col, row, .{
+const VisibleSubrange = struct {
+    draw_y: u16,
+    clip_top: u16,
+    height: u16,
+};
+
+fn visibleSubrange(start: u16, height: u16, clip_top: u16, viewport_h: u16) ?VisibleSubrange {
+    if (height == 0 or viewport_h == 0) return null;
+    const end = start +| height;
+    const clip_bottom = clip_top +| viewport_h;
+    const visible_top = @max(start, clip_top);
+    const visible_bottom = @min(end, clip_bottom);
+    if (visible_top >= visible_bottom) return null;
+    return .{
+        .draw_y = visible_top - clip_top,
+        .clip_top = visible_top - start,
+        .height = visible_bottom - visible_top,
+    };
+}
+
+fn visibleEntryRow(row: u16, clip_top: u16, viewport_h: u16) ?u16 {
+    const clip_bottom = clip_top +| viewport_h;
+    if (row < clip_top or row >= clip_bottom) return null;
+    return row - clip_top;
+}
+
+fn drawTimelineRail(tl: vaxis.Window, col: u16, clip_top: u16, block_h: u16, dot: theme.Color, p: theme.Palette) void {
+    if (col >= tl.width) return;
+    var local_row: u16 = 0;
+    while (local_row < tl.height) : (local_row += 1) {
+        const full_row = clip_top +| local_row;
+        if (full_row >= block_h) break;
+        if (full_row == 0) {
+            tl.writeCell(col, local_row, .{
+                .char = .{ .grapheme = "●", .width = 1 },
+                .style = .{ .fg = dot, .bg = p.bg },
+            });
+            continue;
+        }
+        tl.writeCell(col, local_row, .{
             .char = .{ .grapheme = "│", .width = 1 },
             .style = .{ .fg = p.inactive, .bg = p.bg },
         });
     }
-    if (y < tl.height) {
-        tl.writeCell(col, y, .{
-            .char = .{ .grapheme = "●", .width = 1 },
-            .style = .{ .fg = dot, .bg = p.bg },
-        });
+}
+
+fn drawClippedCardBorder(card: vaxis.Window, clip_top: u16, full_h: u16, fg: theme.Color, bg: theme.Color) void {
+    if (card.width < 2 or card.height == 0 or full_h == 0) return;
+    var row: u16 = 0;
+    while (row < card.height) : (row += 1) {
+        card.writeCell(0, row, .{ .char = .{ .grapheme = "│", .width = 1 }, .style = .{ .fg = fg, .bg = bg } });
+        card.writeCell(card.width - 1, row, .{ .char = .{ .grapheme = "│", .width = 1 }, .style = .{ .fg = fg, .bg = bg } });
     }
+
+    if (clip_top == 0) {
+        drawCardHorizontal(card, 0, "╭", "╮", fg, bg);
+    }
+    if (clip_top + card.height >= full_h) {
+        drawCardHorizontal(card, card.height - 1, "╰", "╯", fg, bg);
+    }
+}
+
+fn drawCardHorizontal(card: vaxis.Window, row: u16, left: []const u8, right: []const u8, fg: theme.Color, bg: theme.Color) void {
+    if (card.width < 2 or row >= card.height) return;
+    const style: vaxis.Cell.Style = .{ .fg = fg, .bg = bg };
+    card.writeCell(0, row, .{ .char = .{ .grapheme = left, .width = 1 }, .style = style });
+    var x: u16 = 1;
+    while (x + 1 < card.width) : (x += 1) {
+        card.writeCell(x, row, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = style });
+    }
+    card.writeCell(card.width - 1, row, .{ .char = .{ .grapheme = right, .width = 1 }, .style = style });
 }
 
 const MarkdownKind = enum {
@@ -839,6 +913,9 @@ const MarkdownKind = enum {
     heading2,
     heading3,
     list,
+    table_header,
+    table_rule,
+    table,
     code,
     rule,
     blank,
@@ -854,33 +931,54 @@ const WrapChunk = struct {
     consumed: usize,
 };
 
+const TableAlign = enum { left, right, center };
+
+const TableRow = struct {
+    cells: []const []const u8,
+};
+
 fn renderMarkdownLines(a: std.mem.Allocator, text: []const u8, width: u16) ![]MarkdownLine {
     var out: std.ArrayList(MarkdownLine) = .empty;
     const safe_w = @max(@as(u16, 1), width);
     var in_code = false;
 
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |raw_line| {
-        const line = std.mem.trimRight(u8, raw_line, "\r");
+    var source_lines: std.ArrayList([]const u8) = .empty;
+    var split = std.mem.splitScalar(u8, text, '\n');
+    while (split.next()) |raw_line| {
+        try source_lines.append(a, std.mem.trimRight(u8, raw_line, "\r"));
+    }
+
+    var idx: usize = 0;
+    while (idx < source_lines.items.len) {
+        const line = source_lines.items[idx];
         const trimmed = std.mem.trim(u8, line, " \t");
 
         if (std.mem.startsWith(u8, trimmed, "```")) {
             in_code = !in_code;
+            idx += 1;
             continue;
         }
 
         if (in_code) {
             try appendWrappedMarkdownLine(a, &out, line, .code, safe_w, 0, true);
+            idx += 1;
+            continue;
+        }
+
+        if (try appendMarkdownTable(a, &out, source_lines.items, idx, safe_w)) |consumed| {
+            idx += consumed;
             continue;
         }
 
         if (trimmed.len == 0) {
             try appendBlankMarkdownLine(a, &out);
+            idx += 1;
             continue;
         }
 
         if (isMarkdownRule(trimmed)) {
             try out.append(a, .{ .text = try repeatText(a, "─", safe_w), .kind = .rule });
+            idx += 1;
             continue;
         }
 
@@ -890,6 +988,7 @@ fn renderMarkdownLines(a: std.mem.Allocator, text: []const u8, width: u16) ![]Ma
             }
             const cleaned = try cleanInlineMarkdown(a, heading.text);
             try appendWrappedMarkdownLine(a, &out, cleaned, heading.kind, safe_w, 0, false);
+            idx += 1;
             continue;
         }
 
@@ -897,17 +996,20 @@ fn renderMarkdownLines(a: std.mem.Allocator, text: []const u8, width: u16) ![]Ma
             const cleaned = try cleanInlineMarkdown(a, body);
             const rendered = try std.fmt.allocPrint(a, "• {s}", .{cleaned});
             try appendWrappedMarkdownLine(a, &out, rendered, .list, safe_w, 2, false);
+            idx += 1;
             continue;
         }
 
         if (markdownNumbered(trimmed)) |numbered| {
             const cleaned = try cleanInlineMarkdown(a, numbered);
             try appendWrappedMarkdownLine(a, &out, cleaned, .list, safe_w, 3, false);
+            idx += 1;
             continue;
         }
 
         const cleaned = try cleanInlineMarkdown(a, line);
         try appendWrappedMarkdownLine(a, &out, cleaned, .normal, safe_w, 0, false);
+        idx += 1;
     }
 
     if (out.items.len == 0) {
@@ -915,6 +1017,203 @@ fn renderMarkdownLines(a: std.mem.Allocator, text: []const u8, width: u16) ![]Ma
     }
     trimTrailingBlankMarkdownLines(&out);
     return out.toOwnedSlice(a);
+}
+
+fn appendMarkdownTable(
+    a: std.mem.Allocator,
+    out: *std.ArrayList(MarkdownLine),
+    lines: []const []const u8,
+    start: usize,
+    width: u16,
+) !?usize {
+    if (start + 2 >= lines.len) return null;
+
+    const header_line = std.mem.trim(u8, lines[start], " \t");
+    const delimiter_line = std.mem.trim(u8, lines[start + 1], " \t");
+    if (!isPotentialTableRow(header_line)) return null;
+
+    const aligns = (try parseTableDelimiter(a, delimiter_line)) orelse return null;
+    const header = try parseTableRow(a, header_line);
+    if (header.cells.len == 0 or header.cells.len != aligns.len) return null;
+
+    var rows: std.ArrayList(TableRow) = .empty;
+    var idx = start + 2;
+    while (idx < lines.len) : (idx += 1) {
+        const line = std.mem.trim(u8, lines[idx], " \t");
+        if (line.len == 0 or std.mem.startsWith(u8, line, "```") or !isPotentialTableRow(line)) break;
+        const row = try parseTableRow(a, line);
+        if (row.cells.len == 0) break;
+        try rows.append(a, row);
+    }
+    if (rows.items.len == 0) return null;
+
+    const col_widths = try tableColumnWidths(a, header, rows.items, aligns, width);
+    try out.append(a, .{ .text = try renderTableRow(a, header, col_widths, aligns), .kind = .table_header });
+    try out.append(a, .{ .text = try renderTableRule(a, col_widths), .kind = .table_rule });
+    for (rows.items) |row| {
+        try out.append(a, .{ .text = try renderTableRow(a, row, col_widths, aligns), .kind = .table });
+    }
+
+    return idx - start;
+}
+
+fn isPotentialTableRow(line: []const u8) bool {
+    return std.mem.indexOfScalar(u8, line, '|') != null;
+}
+
+fn parseTableRow(a: std.mem.Allocator, line: []const u8) !TableRow {
+    var body = std.mem.trim(u8, line, " \t");
+    if (body.len > 0 and body[0] == '|') body = body[1..];
+    if (body.len > 0 and body[body.len - 1] == '|') body = body[0 .. body.len - 1];
+
+    var cells: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, body, '|');
+    while (it.next()) |raw_cell| {
+        const cleaned = try cleanInlineMarkdown(a, std.mem.trim(u8, raw_cell, " \t"));
+        try cells.append(a, cleaned);
+    }
+    return .{ .cells = try cells.toOwnedSlice(a) };
+}
+
+fn parseTableDelimiter(a: std.mem.Allocator, line: []const u8) !?[]const TableAlign {
+    if (!isPotentialTableRow(line)) return null;
+    var body = std.mem.trim(u8, line, " \t");
+    if (body.len > 0 and body[0] == '|') body = body[1..];
+    if (body.len > 0 and body[body.len - 1] == '|') body = body[0 .. body.len - 1];
+
+    var aligns: std.ArrayList(TableAlign) = .empty;
+    var it = std.mem.splitScalar(u8, body, '|');
+    while (it.next()) |raw_cell| {
+        const cell = std.mem.trim(u8, raw_cell, " \t");
+        const alignment = parseTableDelimiterCell(cell) orelse return null;
+        try aligns.append(a, alignment);
+    }
+    if (aligns.items.len == 0) return null;
+    return try aligns.toOwnedSlice(a);
+}
+
+fn parseTableDelimiterCell(cell: []const u8) ?TableAlign {
+    if (cell.len < 3) return null;
+    var hyphen_count: usize = 0;
+    for (cell, 0..) |c, i| {
+        switch (c) {
+            '-' => hyphen_count += 1,
+            ':' => if (i != 0 and i + 1 != cell.len) return null,
+            else => return null,
+        }
+    }
+    if (hyphen_count < 3) return null;
+    const left = cell[0] == ':';
+    const right = cell[cell.len - 1] == ':';
+    if (left and right) return .center;
+    if (right) return .right;
+    return .left;
+}
+
+fn tableColumnWidths(
+    a: std.mem.Allocator,
+    header: TableRow,
+    rows: []const TableRow,
+    aligns: []const TableAlign,
+    width: u16,
+) ![]u16 {
+    const col_count = aligns.len;
+    var widths = try a.alloc(u16, col_count);
+    @memset(widths, 1);
+
+    for (0..col_count) |col| {
+        widths[col] = @max(widths[col], cellWidth(tableCell(header, col)));
+        for (rows) |row| {
+            widths[col] = @max(widths[col], cellWidth(tableCell(row, col)));
+        }
+    }
+
+    const separator_w: u16 = if (col_count > 0) @as(u16, @intCast((col_count - 1) * 3)) else 0;
+    const available = width -| separator_w;
+    var total = sumWidths(widths);
+    if (available == 0) {
+        @memset(widths, 1);
+        return widths;
+    }
+
+    while (total > available) {
+        var widest: ?usize = null;
+        for (widths, 0..) |w, idx| {
+            if (w <= 1) continue;
+            if (widest == null or w > widths[widest.?]) widest = idx;
+        }
+        const idx = widest orelse break;
+        widths[idx] -= 1;
+        total -= 1;
+    }
+
+    return widths;
+}
+
+fn tableCell(row: TableRow, col: usize) []const u8 {
+    return if (col < row.cells.len) row.cells[col] else "";
+}
+
+fn cellWidth(text: []const u8) u16 {
+    return @intCast(@min(utf8ColumnCount(text), std.math.maxInt(u16)));
+}
+
+fn sumWidths(widths: []const u16) u16 {
+    var total: u16 = 0;
+    for (widths) |w| total +|= w;
+    return total;
+}
+
+fn renderTableRow(a: std.mem.Allocator, row: TableRow, widths: []const u16, aligns: []const TableAlign) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (widths, 0..) |w, col| {
+        if (col > 0) try out.appendSlice(a, " │ ");
+        try appendAlignedCell(a, &out, tableCell(row, col), w, aligns[col]);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn renderTableRule(a: std.mem.Allocator, widths: []const u16) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (widths, 0..) |w, col| {
+        if (col > 0) try out.appendSlice(a, "─┼─");
+        try out.appendSlice(a, try repeatText(a, "─", w));
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn appendAlignedCell(a: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, width: u16, alignment: TableAlign) !void {
+    const clipped = clippedText(text, width);
+    const clipped_w = cellWidth(clipped);
+    const pad = width -| clipped_w;
+    switch (alignment) {
+        .left => {
+            try out.appendSlice(a, clipped);
+            try out.appendSlice(a, try repeatText(a, " ", pad));
+        },
+        .right => {
+            try out.appendSlice(a, try repeatText(a, " ", pad));
+            try out.appendSlice(a, clipped);
+        },
+        .center => {
+            const left_pad = pad / 2;
+            const right_pad = pad - left_pad;
+            try out.appendSlice(a, try repeatText(a, " ", left_pad));
+            try out.appendSlice(a, clipped);
+            try out.appendSlice(a, try repeatText(a, " ", right_pad));
+        },
+    }
+}
+
+fn utf8ColumnCount(text: []const u8) usize {
+    var cols: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const step: usize = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        i += if (i + step <= text.len) step else 1;
+        cols += 1;
+    }
+    return cols;
 }
 
 fn markdownLineCount(a: std.mem.Allocator, text: []const u8, width: u16) !u16 {
@@ -1056,13 +1355,58 @@ fn drawMarkdownLines(
     base_style: vaxis.Cell.Style,
     lines: []const MarkdownLine,
 ) void {
-    for (lines, 0..) |line, idx| {
-        if (idx >= win.height) break;
-        const row: u16 = @intCast(idx);
+    drawMarkdownLinesFrom(win, p, visual, base_style, lines, 0);
+}
+
+fn drawMarkdownLinesFrom(
+    win: vaxis.Window,
+    p: theme.Palette,
+    visual: TimelineVisual,
+    base_style: vaxis.Cell.Style,
+    lines: []const MarkdownLine,
+    start_line: u16,
+) void {
+    var local_row: u16 = 0;
+    var idx: usize = @intCast(start_line);
+    while (idx < lines.len and local_row < win.height) : ({
+        idx += 1;
+        local_row += 1;
+    }) {
+        const line = lines[idx];
         const style = markdownStyle(p, visual, base_style, line.kind);
-        if (line.kind == .code) fillMarkdownRow(win, row, style.bg);
-        const seg = [_]vaxis.Segment{.{ .text = line.text, .style = style }};
-        widgets.printLeft(win, row, 0, &seg);
+        if (line.kind == .code) fillMarkdownRow(win, local_row, style.bg);
+        if (line.kind == .table or line.kind == .table_header) {
+            drawTableMarkdownLine(win, local_row, line.text, style, .{ .fg = p.border, .bg = visual.card_bg });
+        } else {
+            const seg = [_]vaxis.Segment{.{ .text = line.text, .style = style }};
+            widgets.printLeft(win, local_row, 0, &seg);
+        }
+    }
+}
+
+fn drawTableMarkdownLine(win: vaxis.Window, row: u16, text: []const u8, text_style: vaxis.Cell.Style, border_style: vaxis.Cell.Style) void {
+    var col: u16 = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (!std.mem.startsWith(u8, text[i..], "│")) {
+            i += 1;
+            continue;
+        }
+        if (start < i) {
+            const seg = [_]vaxis.Segment{.{ .text = text[start..i], .style = text_style }};
+            widgets.printLeft(win, row, col, &seg);
+            col +|= cellWidth(text[start..i]);
+        }
+        const sep = [_]vaxis.Segment{.{ .text = "│", .style = border_style }};
+        widgets.printLeft(win, row, col, &sep);
+        col +|= 1;
+        i += "│".len;
+        start = i;
+    }
+    if (start < text.len) {
+        const seg = [_]vaxis.Segment{.{ .text = text[start..], .style = text_style }};
+        widgets.printLeft(win, row, col, &seg);
     }
 }
 
@@ -1078,10 +1422,20 @@ fn markdownStyle(p: theme.Palette, visual: TimelineVisual, base: vaxis.Cell.Styl
             .bg = visual.card_bg,
             .bold = true,
         },
-        .list => .{
+        .list, .table => .{
             .fg = visual.body_fg,
             .bg = visual.card_bg,
             .italic = visual.italic,
+        },
+        .table_header => .{
+            .fg = visual.body_fg,
+            .bg = visual.card_bg,
+            .bold = true,
+            .italic = visual.italic,
+        },
+        .table_rule => .{
+            .fg = p.border,
+            .bg = visual.card_bg,
         },
         .code => .{
             .fg = p.text,
@@ -1549,6 +1903,63 @@ test "timelineViewport scrolls within one tall grouped agent message" {
     try std.testing.expect(older.top < block_h and older.bottom > 0);
 }
 
+test "timelineEntryVisibility handles clipped entry ranges" {
+    const viewport: TimelineViewport = .{ .top = 10, .bottom = 20, .total = 40, .max_scroll = 30 };
+
+    const full = timelineEntryVisibility(12, 4, viewport).?;
+    try std.testing.expectEqual(@as(u16, 2), full.draw_y);
+    try std.testing.expectEqual(@as(u16, 0), full.clip_top);
+    try std.testing.expectEqual(@as(u16, 4), full.height);
+
+    const top_clipped = timelineEntryVisibility(6, 8, viewport).?;
+    try std.testing.expectEqual(@as(u16, 0), top_clipped.draw_y);
+    try std.testing.expectEqual(@as(u16, 4), top_clipped.clip_top);
+    try std.testing.expectEqual(@as(u16, 4), top_clipped.height);
+
+    const bottom_clipped = timelineEntryVisibility(18, 8, viewport).?;
+    try std.testing.expectEqual(@as(u16, 8), bottom_clipped.draw_y);
+    try std.testing.expectEqual(@as(u16, 0), bottom_clipped.clip_top);
+    try std.testing.expectEqual(@as(u16, 2), bottom_clipped.height);
+
+    const both_clipped = timelineEntryVisibility(5, 30, viewport).?;
+    try std.testing.expectEqual(@as(u16, 0), both_clipped.draw_y);
+    try std.testing.expectEqual(@as(u16, 5), both_clipped.clip_top);
+    try std.testing.expectEqual(@as(u16, 10), both_clipped.height);
+
+    try std.testing.expect(timelineEntryVisibility(0, 4, viewport) == null);
+    try std.testing.expect(timelineEntryVisibility(20, 4, viewport) == null);
+}
+
+test "timelineEntryVisibility keeps tall markdown entry inside viewport" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const entry: state.LogEntry = .{
+        .timestamp_ms = 0,
+        .kind = .agent,
+        .content =
+        \\# Title
+        \\
+        \\| Variable | Type | Purpose |
+        \\| --- | --- | --- |
+        \\| route | Route | Active screen |
+        \\| ss | session.State | Focus, scroll, prompt |
+        \\
+        \\A long paragraph that should make the entry tall enough for the viewport to land inside it after resizing.
+        ,
+        .meta = "",
+    };
+    const block_h = try heightOf(a, entry, 42);
+    try std.testing.expect(block_h > 8);
+
+    const viewport: TimelineViewport = .{ .top = 5, .bottom = 11, .total = block_h, .max_scroll = block_h -| 6 };
+    const vis = timelineEntryVisibility(0, block_h, viewport).?;
+    try std.testing.expectEqual(@as(u16, 0), vis.draw_y);
+    try std.testing.expectEqual(@as(u16, 5), vis.clip_top);
+    try std.testing.expect(vis.height <= 6);
+}
+
 test "renderMarkdownLines formats headings lists and inline markers" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1580,6 +1991,133 @@ test "renderMarkdownLines preserves fenced code indentation" {
     try std.testing.expectEqual(@as(usize, 1), lines.len);
     try std.testing.expectEqual(.code, lines[0].kind);
     try std.testing.expectEqualStrings("    const x = 1;", lines[0].text);
+}
+
+test "renderMarkdownLines formats markdown tables" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lines = try renderMarkdownLines(a,
+        \\| Variable | Type | Purpose |
+        \\| --- | :---: | ---: |
+        \\| route | Route | Active screen |
+    , 80);
+
+    try std.testing.expectEqual(@as(usize, 3), lines.len);
+    try std.testing.expectEqual(.table_header, lines[0].kind);
+    try std.testing.expectEqual(.table_rule, lines[1].kind);
+    try std.testing.expectEqual(.table, lines[2].kind);
+    try std.testing.expect(std.mem.indexOf(u8, lines[0].text, "Variable") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[0].text, "│") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[2].text, "Active screen") != null);
+}
+
+test "renderMarkdownLines handles table alignment markers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lines = try renderMarkdownLines(a,
+        \\| Left | Center | Right |
+        \\| :--- | :---: | ---: |
+        \\| x | y | z |
+    , 80);
+
+    try std.testing.expectEqual(@as(usize, 3), lines.len);
+    try std.testing.expect(std.mem.startsWith(u8, lines[2].text, "x"));
+    try std.testing.expect(std.mem.indexOf(u8, lines[2].text, " y ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[2].text, "    z") != null);
+}
+
+test "renderMarkdownLines cleans inline markers inside table cells" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lines = try renderMarkdownLines(a,
+        \\| File | Purpose |
+        \\| --- | --- |
+        \\| `main.zig` | **Entry point** |
+    , 80);
+
+    try std.testing.expectEqual(@as(usize, 3), lines.len);
+    try std.testing.expect(std.mem.indexOf(u8, lines[2].text, "`") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[2].text, "**") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[2].text, "main.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[2].text, "Entry point") != null);
+}
+
+test "renderMarkdownLines clips wide tables to available width" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lines = try renderMarkdownLines(a,
+        \\| First column | Second column | Third column |
+        \\| --- | --- | --- |
+        \\| alpha value | beta value | gamma value |
+    , 18);
+
+    try std.testing.expectEqual(@as(usize, 3), lines.len);
+    for (lines) |line| {
+        try std.testing.expect(cellWidth(line.text) <= 18);
+    }
+}
+
+test "renderMarkdownLines leaves malformed tables as plain markdown" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lines = try renderMarkdownLines(a,
+        \\| Name | Value |
+        \\| nope | nope |
+    , 80);
+
+    try std.testing.expectEqual(@as(usize, 2), lines.len);
+    try std.testing.expectEqual(.normal, lines[0].kind);
+    try std.testing.expectEqual(.normal, lines[1].kind);
+    try std.testing.expectEqualStrings("| Name | Value |", lines[0].text);
+}
+
+test "renderMarkdownLines keeps pipe characters inside fenced code" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lines = try renderMarkdownLines(a,
+        \\```
+        \\| not | a table |
+        \\| --- | --- |
+        \\```
+    , 80);
+
+    try std.testing.expectEqual(@as(usize, 2), lines.len);
+    try std.testing.expectEqual(.code, lines[0].kind);
+    try std.testing.expectEqual(.code, lines[1].kind);
+}
+
+test "timeline height uses markdown table rows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const entry: state.LogEntry = .{
+        .timestamp_ms = 0,
+        .kind = .agent,
+        .content =
+        \\| Variable | Type |
+        \\| --- | --- |
+        \\| route | Route |
+        \\| ss | session.State |
+        ,
+        .meta = "",
+    };
+
+    const rendered = try renderMarkdownLines(a, entry.content, 40);
+    try std.testing.expectEqual(@as(usize, 4), rendered.len);
+    try std.testing.expectEqual(@as(u16, 7), try heightOf(a, entry, 46));
 }
 
 test "timeline height uses markdown rendered rows" {
