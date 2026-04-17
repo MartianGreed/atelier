@@ -702,11 +702,26 @@ fn drawProjectCard(a: std.mem.Allocator, body: vaxis.Window, x: u16, y: u16, w: 
     widgets.printLeft(card, 2, 2, &status);
 
     if (h > 4) {
+        const touched_text = try relativeTouchedLabel(a, proj.touched_at_ms);
         const touched = [_]vaxis.Segment{
-            .{ .text = "touched 2d ago", .style = .{ .fg = p.label, .bg = p.surface } },
+            .{ .text = touched_text, .style = .{ .fg = p.label, .bg = p.surface } },
         };
         widgets.printLeft(card, 3, 2, &touched);
     }
+}
+
+fn relativeTouchedLabel(a: std.mem.Allocator, touched_at_ms: i64) ![]const u8 {
+    const delta_ms = @max(std.time.milliTimestamp() - touched_at_ms, 0);
+    const min_ms: i64 = 60 * 1000;
+    const hour_ms: i64 = 60 * min_ms;
+    const day_ms: i64 = 24 * hour_ms;
+    if (delta_ms < hour_ms) {
+        return std.fmt.allocPrint(a, "touched {d}m ago", .{@max(@divFloor(delta_ms, min_ms), 1)});
+    }
+    if (delta_ms < day_ms) {
+        return std.fmt.allocPrint(a, "touched {d}h ago", .{@divFloor(delta_ms, hour_ms)});
+    }
+    return std.fmt.allocPrint(a, "touched {d}d ago", .{@divFloor(delta_ms, day_ms)});
 }
 
 fn drawSuggestedActions(body: vaxis.Window, x: u16, y: u16, w: u16, h: u16, p: theme.Palette) void {
@@ -838,4 +853,17 @@ test "runtimeLabel uses compact hour format" {
     const label = try runtimeLabel(a, s);
     defer a.free(label);
     try std.testing.expectEqualStrings("2h09", label);
+}
+
+test "relativeTouchedLabel uses compact units" {
+    const a = std.testing.allocator;
+    const now = std.time.milliTimestamp();
+
+    const minutes = try relativeTouchedLabel(a, now - 5 * 60 * 1000);
+    defer a.free(minutes);
+    try std.testing.expectEqualStrings("touched 5m ago", minutes);
+
+    const hours = try relativeTouchedLabel(a, now - 3 * 60 * 60 * 1000);
+    defer a.free(hours);
+    try std.testing.expectEqualStrings("touched 3h ago", hours);
 }

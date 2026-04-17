@@ -10,11 +10,18 @@ const widgets = @import("../widgets.zig");
 const config = @import("../config.zig");
 
 pub const Focus = enum { prompt, timeline, sidebar };
+pub const Mode = enum { normal, insert };
 
 pub const State = struct {
     allocator: std.mem.Allocator,
     focus: Focus,
+    mode: Mode,
     scroll: u16,
+    sidebar_selected: u32,
+    collapsed_projects: std.ArrayList([]u8),
+    sidebar_search_active: bool,
+    sidebar_query: vaxis.widgets.TextInput,
+    pending_delete_session_id: ?[]u8,
     inspector_open: bool,
     prompt: vaxis.widgets.TextInput,
 
@@ -22,29 +29,98 @@ pub const State = struct {
         return .{
             .allocator = allocator,
             .focus = .prompt,
+            .mode = .insert,
             .scroll = 0,
+            .sidebar_selected = 0,
+            .collapsed_projects = .empty,
+            .sidebar_search_active = false,
+            .sidebar_query = .init(allocator),
+            .pending_delete_session_id = null,
             .inspector_open = true,
             .prompt = .init(allocator),
         };
     }
 
     pub fn deinit(self: *State) void {
+        self.clearCollapsedProjects();
+        self.clearPendingDelete();
+        self.collapsed_projects.deinit(self.allocator);
+        self.sidebar_query.deinit();
         self.prompt.deinit();
     }
 
     pub fn reset(self: *State) void {
         self.prompt.clearAndFree();
         self.focus = .prompt;
+        self.mode = .insert;
         self.scroll = 0;
+        self.sidebar_selected = 0;
+        self.clearCollapsedProjects();
+        self.sidebar_search_active = false;
+        self.sidebar_query.clearAndFree();
+        self.clearPendingDelete();
+    }
+
+    pub fn resetForSessionSwitch(self: *State) void {
+        self.prompt.clearAndFree();
+        self.scroll = 0;
+        self.mode = .insert;
+        self.focus = .prompt;
+        self.sidebar_search_active = false;
+        self.sidebar_query.clearAndFree();
+        self.clearPendingDelete();
+    }
+
+    fn clearCollapsedProjects(self: *State) void {
+        for (self.collapsed_projects.items) |id| self.allocator.free(id);
+        self.collapsed_projects.clearRetainingCapacity();
+    }
+
+    pub fn clearPendingDelete(self: *State) void {
+        if (self.pending_delete_session_id) |id| self.allocator.free(id);
+        self.pending_delete_session_id = null;
     }
 };
 
-pub const Outcome = enum { none, back, submit };
+pub const Outcome = enum {
+    none,
+    back,
+    submit,
+    sidebar_activate,
+    create_sub_session,
+    delete_session_requested,
+};
+
+pub fn ownsKeyBeforeGlobal(s: *const State, key: vaxis.Key) bool {
+    if (s.mode == .insert) {
+        if (key.matches(vaxis.Key.escape, .{}) or key.matches('c', .{ .ctrl = true })) return true;
+        if (key.matches(vaxis.Key.enter, .{}) or key.matches(vaxis.Key.enter, .{ .ctrl = true })) return true;
+        if (s.focus != .prompt) return false;
+        return widgets.textInputOwnsKey(key);
+    }
+
+    if (s.sidebar_search_active) {
+        if (key.matches(vaxis.Key.escape, .{}) or key.matches(vaxis.Key.enter, .{})) return true;
+        if (key.matches(vaxis.Key.down, .{}) or key.matches(vaxis.Key.up, .{})) return true;
+        return widgets.textInputOwnsKey(key);
+    }
+
+    if (s.pending_delete_session_id != null) {
+        if (key.matches(vaxis.Key.enter, .{}) or key.matches(vaxis.Key.escape, .{})) return true;
+    }
+
+    if (key.matches('/', .{}) or key.matches('j', .{}) or key.matches('k', .{})) return true;
+    if (key.matches('a', .{}) or key.matches('d', .{}) or key.matches(vaxis.Key.enter, .{})) return true;
+    if (key.matches(vaxis.Key.down, .{}) or key.matches(vaxis.Key.up, .{})) return true;
+    return false;
+}
 
 pub fn handleKey(s: *State, key: vaxis.Key, cfg: *const config.Config) !Outcome {
-    if (key.matches(vaxis.Key.escape, .{})) return .back;
-
-    if (s.focus == .prompt) {
+    if (s.mode == .insert) {
+        if (isInsertExitKey(key)) {
+            leaveInsertMode(s);
+            return .none;
+        }
         if (promptScrollAction(cfg, key)) |action| {
             return handleSessionAction(s, action) orelse .none;
         }
@@ -56,15 +132,102 @@ pub fn handleKey(s: *State, key: vaxis.Key, cfg: *const config.Config) !Outcome 
         if (key.matches(vaxis.Key.enter, .{}) or key.matches(vaxis.Key.enter, .{ .ctrl = true })) {
             return .submit;
         }
+        s.focus = .prompt;
         try s.prompt.update(.{ .key_press = key });
         return .none;
     }
+
+    if (s.sidebar_search_active) {
+        return handleSidebarSearchKey(s, key);
+    }
+
+    if (s.pending_delete_session_id != null and key.matches(vaxis.Key.enter, .{})) {
+        return .delete_session_requested;
+    }
+    if (s.pending_delete_session_id != null and key.matches(vaxis.Key.escape, .{})) {
+        s.clearPendingDelete();
+        return .none;
+    }
+    if (key.matches(vaxis.Key.escape, .{})) return .back;
+    if (key.matches('i', .{})) {
+        enterInsertMode(s);
+        return .none;
+    }
+    if (key.matches('/', .{})) {
+        startSidebarSearch(s);
+        return .none;
+    }
+    if (key.matches('j', .{}) or key.matches(vaxis.Key.down, .{})) {
+        moveSidebarSelection(s, .next);
+        return .none;
+    }
+    if (key.matches('k', .{}) or key.matches(vaxis.Key.up, .{})) {
+        moveSidebarSelection(s, .prev);
+        return .none;
+    }
+    if (key.matches('a', .{})) return .create_sub_session;
+    if (key.matches('d', .{})) return .delete_session_requested;
 
     if (cfg.lookup(.session, key)) |action| {
         if (handleSessionAction(s, action)) |outcome| return outcome;
     }
 
     return .none;
+}
+
+fn handleSidebarSearchKey(s: *State, key: vaxis.Key) !Outcome {
+    if (key.matches(vaxis.Key.escape, .{})) {
+        s.sidebar_search_active = false;
+        s.sidebar_query.clearAndFree();
+        s.sidebar_selected = 0;
+        return .none;
+    }
+    if (key.matches(vaxis.Key.enter, .{})) return .sidebar_activate;
+    if (key.matches(vaxis.Key.down, .{})) {
+        s.sidebar_selected +|= 1;
+        return .none;
+    }
+    if (key.matches(vaxis.Key.up, .{})) {
+        s.sidebar_selected -|= 1;
+        return .none;
+    }
+    const before = s.sidebar_query.buf.realLength();
+    try s.sidebar_query.update(.{ .key_press = key });
+    const after = s.sidebar_query.buf.realLength();
+    if (before != after) s.sidebar_selected = 0;
+    return .none;
+}
+
+fn isInsertExitKey(key: vaxis.Key) bool {
+    return key.matches(vaxis.Key.escape, .{}) or key.matches('c', .{ .ctrl = true });
+}
+
+fn enterInsertMode(s: *State) void {
+    s.mode = .insert;
+    s.focus = .prompt;
+}
+
+fn leaveInsertMode(s: *State) void {
+    s.mode = .normal;
+    if (s.focus == .prompt) s.focus = .timeline;
+}
+
+const SidebarDirection = enum { next, prev };
+
+fn startSidebarSearch(s: *State) void {
+    s.sidebar_search_active = true;
+    s.focus = .sidebar;
+    s.sidebar_selected = 0;
+    s.clearPendingDelete();
+}
+
+fn moveSidebarSelection(s: *State, direction: SidebarDirection) void {
+    s.focus = .sidebar;
+    s.clearPendingDelete();
+    switch (direction) {
+        .next => s.sidebar_selected +|= 1,
+        .prev => s.sidebar_selected -|= 1,
+    }
 }
 
 fn promptScrollAction(cfg: *const config.Config, key: vaxis.Key) ?config.Action {
@@ -78,7 +241,26 @@ fn promptScrollAction(cfg: *const config.Config, key: vaxis.Key) ?config.Action 
 
 fn handleSessionAction(s: *State, action: config.Action) ?Outcome {
     return switch (action) {
-        .send_prompt => .submit,
+        .enter_insert => blk: {
+            enterInsertMode(s);
+            break :blk .none;
+        },
+        .send_prompt => if (s.mode == .insert) .submit else null,
+        .open_item => if (s.focus == .sidebar) .sidebar_activate else null,
+        .search_sessions => blk: {
+            startSidebarSearch(s);
+            break :blk .none;
+        },
+        .create_sub_session => .create_sub_session,
+        .delete_session => .delete_session_requested,
+        .next_session => blk: {
+            moveSidebarSelection(s, .next);
+            break :blk .none;
+        },
+        .prev_session => blk: {
+            moveSidebarSelection(s, .prev);
+            break :blk .none;
+        },
         .toggle_inspector => blk: {
             s.inspector_open = !s.inspector_open;
             break :blk .none;
@@ -136,7 +318,7 @@ pub fn render(
         .y_off = @intCast(layout.footer_y),
         .height = layout.footer_h,
     });
-    try drawFooter(a, footer, p, cfg);
+    try drawFooter(a, footer, p, cfg, s.focus, s.mode);
 
     try drawContent(a, root, layout, p, s, session, projects, sessions);
 
@@ -228,18 +410,27 @@ fn drawTopbar(_: std.mem.Allocator, bar: vaxis.Window, p: theme.Palette, session
     widgets.hline(bar, bar.height - 1, p.border, p.surface);
 }
 
-fn drawFooter(a: std.mem.Allocator, foot: vaxis.Window, p: theme.Palette, cfg: *const config.Config) !void {
+fn drawFooter(a: std.mem.Allocator, foot: vaxis.Window, p: theme.Palette, cfg: *const config.Config, focus: Focus, mode: Mode) !void {
     widgets.fillBg(foot, p.surface);
     widgets.hline(foot, 0, p.border, p.surface);
 
     const row: u16 = if (foot.height > 1) 1 else 0;
-    const run = "enter";
-    const new_session = firstDisplay(cfg.global, "new_session") orelse "ctrl+n";
-    const palette = firstDisplay(cfg.global, "command_palette") orelse "ctrl+k";
-    const cancel = "esc";
-    const left_text = try std.fmt.allocPrint(a, "[{s}] run    [{s}] palette    [{s}] new session    [{s}] back", .{
-        run, palette, new_session, cancel,
-    });
+    const left_text = if (mode == .normal and focus == .sidebar)
+        try std.fmt.allocPrint(a, "[/] search    [j/k] agents    [enter] open    [a] new agent    [d] delete    [i] insert", .{})
+    else switch (mode) {
+        .insert => try std.fmt.allocPrint(a, "[esc] normal    [ctrl+c] normal    [enter] run    [ctrl+u/d] scroll", .{}),
+        .normal => switch (focus) {
+            .sidebar => try std.fmt.allocPrint(a, "[enter] open/toggle    [i] insert    [p] prompt    [t] timeline    [esc] back", .{}),
+            else => blk: {
+                const run = "enter";
+                const new_session = firstDisplay(cfg.global, "new_session") orelse "ctrl+n";
+                const cancel = "esc";
+                break :blk try std.fmt.allocPrint(a, "[/] search    [j/k] agents    [i] insert    [{s}] open    [{s}] new session    [{s}] back", .{
+                    run, new_session, cancel,
+                });
+            },
+        },
+    };
     const left = [_]vaxis.Segment{.{ .text = left_text, .style = .{ .fg = p.dim, .bg = p.surface } }};
     widgets.printLeft(foot, row, 2, &left);
 
@@ -309,7 +500,7 @@ fn drawContent(
             .width = layout.sidebar_w,
             .height = layout.workspace_h,
         });
-        try drawSidebar(a, sb, p, projects, sessions, session);
+        try drawSidebar(a, sb, p, s, projects, sessions, session);
     }
 
     if (layout.main_w > 0 and layout.main_content_h > 0) {
@@ -339,12 +530,15 @@ fn drawSidebar(
     a: std.mem.Allocator,
     sb: vaxis.Window,
     p: theme.Palette,
+    s: *State,
     projects: []const state.Project,
     sessions: []const state.Session,
     current: state.Session,
 ) !void {
     widgets.fillBg(sb, p.bg);
     if (sb.width == 0) return;
+    const rows = try buildSidebarRows(a, s, projects, sessions, current);
+    clampSidebarSelection(s, rows);
 
     var y: u16 = 2;
     const header = [_]vaxis.Segment{
@@ -361,44 +555,38 @@ fn drawSidebar(
 
     const search_win = sb.child(.{ .x_off = 2, .y_off = @intCast(y), .width = sb.width -| 4, .height = 1 });
     widgets.fillBg(search_win, p.surface);
-    const search = [_]vaxis.Segment{
-        .{ .text = "⌕ Search sessions…  ⌘K", .style = .{ .fg = p.label, .bg = p.surface } },
-    };
-    widgets.printLeft(search_win, 0, 1, &search);
+    if (s.sidebar_search_active) {
+        const prefix = [_]vaxis.Segment{
+            .{ .text = "⌕ ", .style = .{ .fg = p.text, .bg = p.surface, .bold = true } },
+        };
+        widgets.printLeft(search_win, 0, 1, &prefix);
+        const input = search_win.child(.{ .x_off = 3, .width = search_win.width -| 4, .height = 1 });
+        s.sidebar_query.drawWithStyle(input, .{ .fg = p.text, .bg = p.surface });
+    } else {
+        const search = [_]vaxis.Segment{
+            .{ .text = "⌕ Search sessions…  /", .style = .{ .fg = p.label, .bg = p.surface } },
+        };
+        widgets.printLeft(search_win, 0, 1, &search);
+    }
     y += 2;
 
-    const active = [_]vaxis.Segment{
-        .{ .text = "ACTIVE", .style = .{ .fg = p.label, .bg = p.bg, .bold = true } },
-    };
-    widgets.printLeft(sb, y, 2, &active);
-    y += 1;
-
-    for (projects) |proj| {
-        if (proj.status != .active) continue;
-        if (y >= sb.height -| 2) break;
-        y = try drawProjectGroup(a, sb, p, proj, sessions, current, y);
-    }
-
-    if (y < sb.height -| 1) {
-        const arch = [_]vaxis.Segment{
-            .{ .text = "ARCHIVED", .style = .{ .fg = p.label, .bg = p.bg, .bold = true } },
-        };
-        widgets.printLeft(sb, y, 2, &arch);
-        y += 1;
-        for (projects) |proj| {
-            if (proj.status == .active) continue;
-            if (y >= sb.height -| 1) break;
-            const prefix = [_]vaxis.Segment{
-                .{ .text = "› ", .style = .{ .fg = p.dim, .bg = p.bg } },
-                .{ .text = proj.name, .style = .{ .fg = p.dim, .bg = p.bg } },
-                .{ .text = "  ", .style = .{ .bg = p.bg } },
-            };
-            widgets.printLeft(sb, y, 2, &prefix);
-            const path_x: u16 = @min(sb.width, 5 + @as(u16, @intCast(proj.name.len)));
-            const path_w: u16 = if (sb.width > path_x + 2) sb.width - path_x - 2 else 0;
-            printClipped(sb, y, path_x, path_w, proj.path, .{ .fg = p.label, .bg = p.bg });
-            y += 1;
+    var selectable_seen: u32 = 0;
+    for (rows) |row| {
+        if (y >= sb.height -| 1) break;
+        switch (row.kind) {
+            .section => {
+                const seg = [_]vaxis.Segment{
+                    .{ .text = row.section, .style = .{ .fg = p.label, .bg = p.bg, .bold = true } },
+                };
+                widgets.printLeft(sb, y, 2, &seg);
+            },
+            .project => drawSidebarProjectRow(a, sb, p, s, row.project.?, sessions, current, row.expanded, false, y),
+            .session => {
+                drawSidebarSessionRow(a, sb, p, s, row.session.?, current, selectable_seen == s.sidebar_selected, y);
+                selectable_seen += 1;
+            },
         }
+        y += 1;
     }
 
     var by: u16 = 0;
@@ -410,22 +598,170 @@ fn drawSidebar(
     }
 }
 
-fn drawProjectGroup(
+const SidebarRowKind = enum { section, project, session };
+
+const SidebarRow = struct {
+    kind: SidebarRowKind,
+    section: []const u8 = "",
+    project: ?state.Project = null,
+    session: ?state.Session = null,
+    expanded: bool = false,
+};
+
+fn buildSidebarRows(
     a: std.mem.Allocator,
-    sb: vaxis.Window,
-    p: theme.Palette,
+    s: *const State,
+    projects: []const state.Project,
+    sessions: []const state.Session,
+    current: state.Session,
+) ![]SidebarRow {
+    var rows: std.ArrayList(SidebarRow) = .empty;
+    const raw_query = try sidebarSearchQuery(a, s);
+    const query = std.mem.trim(u8, raw_query, " \t\r\n");
+    var wrote_active = false;
+    for (projects) |proj| {
+        if (proj.status != .active) continue;
+        const before = rows.items.len;
+        const appended = try appendProjectSidebarRows(a, &rows, s, proj, sessions, current, true, query);
+        if (appended and !wrote_active) {
+            try rows.insert(a, before, .{ .kind = .section, .section = "ACTIVE" });
+            wrote_active = true;
+        }
+    }
+
+    var wrote_archived = false;
+    for (projects) |proj| {
+        if (proj.status == .active) continue;
+        const before = rows.items.len;
+        const appended = try appendProjectSidebarRows(a, &rows, s, proj, sessions, current, false, query);
+        if (appended and !wrote_archived) {
+            try rows.insert(a, before, .{ .kind = .section, .section = "ARCHIVED" });
+            wrote_archived = true;
+        }
+    }
+
+    return rows.toOwnedSlice(a);
+}
+
+fn sidebarSearchQuery(a: std.mem.Allocator, s: *const State) ![]const u8 {
+    if (!s.sidebar_search_active) return "";
+    return try std.fmt.allocPrint(a, "{s}{s}", .{ s.sidebar_query.buf.firstHalf(), s.sidebar_query.buf.secondHalf() });
+}
+
+fn appendProjectSidebarRows(
+    a: std.mem.Allocator,
+    rows: *std.ArrayList(SidebarRow),
+    s: *const State,
     proj: state.Project,
     sessions: []const state.Session,
     current: state.Session,
-    y_in: u16,
-) !u16 {
-    var y = y_in;
+    running_only: bool,
+    query: []const u8,
+) !bool {
+    const expanded = query.len > 0 or !isProjectCollapsed(s, proj.id);
+    const project_row_index = rows.items.len;
+    try rows.append(a, .{ .kind = .project, .project = proj, .expanded = expanded });
+    if (!expanded) return query.len == 0;
+
+    var appended_session = false;
+    for (sessions) |sess| {
+        if (!std.mem.eql(u8, sess.project_id, proj.id)) continue;
+        if (running_only and sess.status != .running) continue;
+        if (!try sessionMatchesQuery(a, sess, proj, query)) continue;
+        try rows.append(a, .{ .kind = .session, .session = sess });
+        appended_session = true;
+    }
+
+    // If the current session is no longer running, still keep it visible under
+    // its project so users can orient themselves after a status transition.
+    if (running_only and std.mem.eql(u8, current.project_id, proj.id) and current.status != .running and try sessionMatchesQuery(a, current, proj, query)) {
+        try rows.append(a, .{ .kind = .session, .session = current });
+        appended_session = true;
+    }
+
+    if (query.len > 0 and !appended_session) {
+        _ = rows.orderedRemove(project_row_index);
+        return false;
+    }
+    return true;
+}
+
+fn sessionMatchesQuery(a: std.mem.Allocator, sess: state.Session, proj: state.Project, query: []const u8) !bool {
+    if (query.len == 0) return true;
+    const preview = try sidebarSessionPreview(a, sess);
+    return fuzzyContains(sess.title, query) or
+        fuzzyContains(sess.backend, query) or
+        fuzzyContains(sess.model, query) or
+        fuzzyContains(preview, query) or
+        fuzzyContains(proj.name, query);
+}
+
+fn fuzzyContains(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    var j: usize = 0;
+    for (haystack) |c| {
+        if (j >= needle.len) return true;
+        if (std.ascii.toLower(c) == std.ascii.toLower(needle[j])) j += 1;
+    }
+    return j >= needle.len;
+}
+
+fn sidebarSessionPreview(a: std.mem.Allocator, sess: state.Session) ![]const u8 {
+    if (firstUserMessage(sess)) |message| {
+        const normalized = try normalizeSingleLine(a, message);
+        if (normalized.len > 0) return normalized;
+    }
+    if (sess.title.len > 0) return try normalizeSingleLine(a, sess.title);
+    if (sess.status_text.len > 0) return try normalizeSingleLine(a, sess.status_text);
+    return try a.dupe(u8, "(no initial task)");
+}
+
+fn firstUserMessage(sess: state.Session) ?[]const u8 {
+    for (sess.log) |entry| {
+        if (entry.kind == .user) return entry.content;
+    }
+    return null;
+}
+
+fn normalizeSingleLine(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+
+    var pending_space = false;
+    for (text) |c| {
+        if (std.ascii.isWhitespace(c)) {
+            pending_space = out.items.len > 0;
+            continue;
+        }
+        if (pending_space) {
+            try out.append(a, ' ');
+            pending_space = false;
+        }
+        try out.append(a, c);
+    }
+    return try out.toOwnedSlice(a);
+}
+
+fn drawSidebarProjectRow(
+    a: std.mem.Allocator,
+    sb: vaxis.Window,
+    p: theme.Palette,
+    s: *const State,
+    proj: state.Project,
+    sessions: []const state.Session,
+    current: state.Session,
+    expanded: bool,
+    selected: bool,
+    y: u16,
+) void {
     const active_n = countProjectSessions(sessions, proj.id, .running);
-    const active_text = try std.fmt.allocPrint(a, "{d} agent{s}", .{ active_n, plural(active_n) });
+    const active_text = std.fmt.allocPrint(a, "{d} agent{s}", .{ active_n, plural(active_n) }) catch "";
     const is_project_current = std.mem.eql(u8, proj.id, current.project_id);
+    const row_bg = if (selected and s.focus == .sidebar) p.surface_select else p.bg;
+    fillSidebarRow(sb, y, row_bg);
     const prefix = [_]vaxis.Segment{
-        .{ .text = if (is_project_current) "▾ " else "› ", .style = .{ .fg = p.dim, .bg = p.bg } },
-        .{ .text = proj.name, .style = .{ .fg = if (is_project_current) p.text else p.muted, .bg = p.bg, .bold = is_project_current } },
+        .{ .text = if (expanded) "▾ " else "› ", .style = .{ .fg = p.dim, .bg = row_bg } },
+        .{ .text = proj.name, .style = .{ .fg = if (is_project_current or selected) p.text else p.muted, .bg = row_bg, .bold = is_project_current or selected } },
     };
     widgets.printLeft(sb, y, 2, &prefix);
     if (sb.width > active_text.len + 5) {
@@ -437,31 +773,127 @@ fn drawProjectGroup(
     const path_x: u16 = @min(sb.width, 5 + @as(u16, @intCast(proj.name.len)));
     const right_limit: u16 = if (sb.width > active_text.len + 6) sb.width - @as(u16, @intCast(active_text.len)) - 5 else sb.width -| 2;
     const path_w: u16 = if (right_limit > path_x) right_limit - path_x else 0;
-    printClipped(sb, y, path_x, path_w, proj.path, .{ .fg = p.label, .bg = p.bg });
-    y += 1;
+    printClipped(sb, y, path_x, path_w, proj.path, .{ .fg = p.label, .bg = row_bg });
+}
 
-    for (sessions) |sess| {
-        if (sess.status != .running or !std.mem.eql(u8, sess.project_id, proj.id)) continue;
-        if (y >= sb.height -| 2) break;
-        const selected = std.mem.eql(u8, sess.id, current.id);
-        const row_bg = if (selected) p.surface_select else p.bg;
-        if (selected) {
-            var x: u16 = 2;
-            while (x + 1 < sb.width) : (x += 1) {
-                sb.writeCell(x, y, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .bg = row_bg } });
-            }
-        }
-        const row = [_]vaxis.Segment{
-            .{ .text = if (selected) "  ● " else "    ● ", .style = .{ .fg = p.live, .bg = row_bg } },
-            .{ .text = sess.model, .style = .{ .fg = p.text, .bg = row_bg } },
-        };
-        widgets.printLeft(sb, y, 2, &row);
-        const status_x: u16 = @min(sb.width, 8 + @as(u16, @intCast(sess.model.len)));
-        const status_w: u16 = if (sb.width > status_x + 2) sb.width - status_x - 2 else 0;
-        printClipped(sb, y, status_x, status_w, sess.status_text, .{ .fg = p.dim, .bg = row_bg });
-        y += 1;
+fn drawSidebarSessionRow(
+    a: std.mem.Allocator,
+    sb: vaxis.Window,
+    p: theme.Palette,
+    s: *const State,
+    sess: state.Session,
+    current: state.Session,
+    selected: bool,
+    y: u16,
+) void {
+    const is_current = std.mem.eql(u8, sess.id, current.id);
+    const row_bg = if ((selected and s.focus == .sidebar) or is_current) p.surface_select else p.bg;
+    fillSidebarRow(sb, y, row_bg);
+    const dot_fg = if (sess.status == .running) p.live else p.inactive;
+    const label = if (sess.backend.len > 0) sess.backend else sess.model;
+    const row = [_]vaxis.Segment{
+        .{ .text = if (is_current) "  ● " else "    ● ", .style = .{ .fg = dot_fg, .bg = row_bg } },
+        .{ .text = label, .style = .{ .fg = p.muted, .bg = row_bg, .bold = selected or is_current } },
+        .{ .text = "  ", .style = .{ .bg = row_bg } },
+    };
+    widgets.printLeft(sb, y, 2, &row);
+
+    const preview = sidebarSessionPreview(a, sess) catch sess.title;
+    const preview_x: u16 = @min(sb.width, 8 + @as(u16, @intCast(label.len)));
+    const preview_w: u16 = if (sb.width > preview_x + 2)
+        sb.width - preview_x - 2
+    else
+        0;
+    printClipped(sb, y, preview_x, preview_w, preview, .{ .fg = p.text, .bg = row_bg, .bold = selected or is_current });
+}
+
+fn fillSidebarRow(sb: vaxis.Window, y: u16, bg: theme.Color) void {
+    if (y >= sb.height) return;
+    var x: u16 = 1;
+    while (x + 1 < sb.width) : (x += 1) {
+        sb.writeCell(x, y, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .bg = bg } });
     }
-    return y + 1;
+}
+
+pub fn activateSidebarSelection(
+    a: std.mem.Allocator,
+    s: *State,
+    projects: []const state.Project,
+    sessions: []const state.Session,
+    current: state.Session,
+) !?[]const u8 {
+    return selectedSidebarSessionId(a, s, projects, sessions, current);
+}
+
+pub fn selectedSidebarSessionId(
+    a: std.mem.Allocator,
+    s: *State,
+    projects: []const state.Project,
+    sessions: []const state.Session,
+    current: state.Session,
+) !?[]const u8 {
+    const rows = try buildSidebarRows(a, s, projects, sessions, current);
+    clampSidebarSelection(s, rows);
+    const row = selectedSidebarRow(rows, s.sidebar_selected) orelse return null;
+    return if (row.session) |sess| sess.id else null;
+}
+
+pub fn requestDelete(s: *State, session_id: []const u8) !bool {
+    if (s.pending_delete_session_id) |pending| {
+        if (std.mem.eql(u8, pending, session_id)) return true;
+    }
+    s.clearPendingDelete();
+    s.pending_delete_session_id = try s.allocator.dupe(u8, session_id);
+    return false;
+}
+
+fn selectedSidebarRow(rows: []const SidebarRow, selected: u32) ?SidebarRow {
+    var seen: u32 = 0;
+    for (rows) |row| {
+        if (!isSelectableSidebarRow(row)) continue;
+        if (seen == selected) return row;
+        seen += 1;
+    }
+    return null;
+}
+
+fn clampSidebarSelection(s: *State, rows: []const SidebarRow) void {
+    const count = sidebarSelectableCount(rows);
+    if (count == 0) {
+        s.sidebar_selected = 0;
+    } else if (s.sidebar_selected >= count) {
+        s.sidebar_selected = count - 1;
+    }
+}
+
+fn sidebarSelectableCount(rows: []const SidebarRow) u32 {
+    var count: u32 = 0;
+    for (rows) |row| {
+        if (isSelectableSidebarRow(row)) count += 1;
+    }
+    return count;
+}
+
+fn isSelectableSidebarRow(row: SidebarRow) bool {
+    return row.kind == .session;
+}
+
+fn isProjectCollapsed(s: *const State, project_id: []const u8) bool {
+    for (s.collapsed_projects.items) |id| {
+        if (std.mem.eql(u8, id, project_id)) return true;
+    }
+    return false;
+}
+
+fn toggleCollapsedProject(s: *State, project_id: []const u8) !void {
+    for (s.collapsed_projects.items, 0..) |id, idx| {
+        if (std.mem.eql(u8, id, project_id)) {
+            s.allocator.free(id);
+            _ = s.collapsed_projects.orderedRemove(idx);
+            return;
+        }
+    }
+    try s.collapsed_projects.append(s.allocator, try s.allocator.dupe(u8, project_id));
 }
 
 fn countProjectSessions(sessions: []const state.Session, project_id: []const u8, status: state.SessionStatus) u32 {
@@ -1622,7 +2054,7 @@ fn drawPrompt(win: vaxis.Window, p: theme.Palette, s: *State) void {
         .height = card_h,
     });
     widgets.fillBg(card, p.surface);
-    const border_fg = if (s.focus == .prompt) p.text else p.border;
+    const border_fg = if (s.mode == .insert) p.text else p.border;
     widgets.roundedBorder(card, border_fg, p.surface);
 
     const inner = card.child(.{
@@ -1642,14 +2074,14 @@ fn drawPrompt(win: vaxis.Window, p: theme.Palette, s: *State) void {
         .width = inner.width -| (2 + actions_w),
         .height = 1,
     });
-    if (s.focus == .prompt) {
+    if (s.mode == .insert) {
         s.prompt.drawWithStyle(input_win, .{ .fg = p.text, .bg = p.surface });
     } else {
         const first = s.prompt.buf.firstHalf();
         const second = s.prompt.buf.secondHalf();
         if (first.len == 0 and second.len == 0) {
             const ph = [_]vaxis.Segment{
-                .{ .text = "Describe the next turn…", .style = .{ .fg = p.label, .bg = p.surface } },
+                .{ .text = "Press i to type…", .style = .{ .fg = p.label, .bg = p.surface } },
             };
             widgets.printLeft(input_win, 0, 0, &ph);
         } else {
@@ -1663,8 +2095,16 @@ fn drawPrompt(win: vaxis.Window, p: theme.Palette, s: *State) void {
 
     if (actions_w > 0) {
         const action_x = inner.width - actions_w;
+        const mode_label = switch (s.mode) {
+            .insert => " INSERT ",
+            .normal => " NORMAL ",
+        };
+        const mode_style = switch (s.mode) {
+            .insert => vaxis.Style{ .fg = p.bg, .bg = p.text, .bold = true },
+            .normal => vaxis.Style{ .fg = p.text, .bg = p.surface_select, .bold = true },
+        };
         const actions = [_]vaxis.Segment{
-            .{ .text = " @ ", .style = .{ .fg = p.muted, .bg = p.surface_select } },
+            .{ .text = mode_label, .style = mode_style },
             .{ .text = "  ", .style = .{ .bg = p.surface } },
             .{ .text = " Run ↵ ", .style = .{ .fg = p.bg, .bg = p.text, .bold = true } },
         };
@@ -1696,12 +2136,19 @@ fn testConfig() !config.Config {
         \\    open_settings: "ctrl+,"
         \\    help: "?"
         \\  session:
-        \\    toggle_inspector: "i"
+        \\    enter_insert: "i"
+        \\    search_sessions: "/"
+        \\    create_sub_session: "a"
+        \\    delete_session: "d"
+        \\    next_session: ["j", "down"]
+        \\    prev_session: ["k", "up"]
+        \\    toggle_inspector: "I"
         \\    focus_prompt: "p"
         \\    focus_timeline: "t"
         \\    focus_sidebar: "s"
-        \\    scroll_down: ["j", "ctrl+d"]
-        \\    scroll_up: ["k", "ctrl+u"]
+        \\    scroll_down: "ctrl+d"
+        \\    scroll_up: "ctrl+u"
+        \\    open_item: "enter"
         \\    pause_agent: "space"
         \\    stop_agent: "ctrl+x"
         \\    send_prompt: "ctrl+enter"
@@ -1733,6 +2180,7 @@ test "prompt focus types normal text despite session shortcuts" {
     try std.testing.expect(s.inspector_open);
     try std.testing.expectEqual(@as(u16, 0), s.scroll);
     try std.testing.expectEqual(Focus.prompt, s.focus);
+    try std.testing.expectEqual(Mode.insert, s.mode);
 }
 
 test "prompt focus uses ctrl-u and ctrl-d for timeline scrolling" {
@@ -1752,7 +2200,7 @@ test "prompt focus uses ctrl-u and ctrl-d for timeline scrolling" {
     try std.testing.expectEqualStrings("ud", got);
 }
 
-test "prompt enter submits and escape backs out" {
+test "insert mode submits and escape returns to normal mode first" {
     var cfg = try testConfig();
     defer cfg.deinit();
     var s = State.init(std.testing.allocator);
@@ -1760,7 +2208,135 @@ test "prompt enter submits and escape backs out" {
 
     try typeAscii(&s, &cfg, "run this");
     try std.testing.expectEqual(Outcome.submit, try handleKey(&s, .{ .codepoint = vaxis.Key.enter }, &cfg));
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.escape }, &cfg));
+    try std.testing.expectEqual(Mode.normal, s.mode);
+    try std.testing.expectEqual(Focus.timeline, s.focus);
     try std.testing.expectEqual(Outcome.back, try handleKey(&s, .{ .codepoint = vaxis.Key.escape }, &cfg));
+}
+
+test "insert mode ctrl-c enters normal mode without quitting" {
+    var cfg = try testConfig();
+    defer cfg.deinit();
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try typeAscii(&s, &cfg, "draft");
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'c', .mods = .{ .ctrl = true } }, &cfg));
+    try std.testing.expectEqual(Mode.normal, s.mode);
+    try std.testing.expectEqual(Focus.timeline, s.focus);
+
+    const got = try takePrompt(&s);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("draft", got);
+}
+
+test "normal mode i enters insert mode and plain text is ignored before that" {
+    var cfg = try testConfig();
+    defer cfg.deinit();
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.escape }, &cfg));
+    try std.testing.expectEqual(Mode.normal, s.mode);
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'x', .text = "x" }, &cfg));
+
+    var empty = try takePrompt(&s);
+    std.testing.allocator.free(empty);
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'i', .text = "i" }, &cfg));
+    try std.testing.expectEqual(Mode.insert, s.mode);
+    try std.testing.expectEqual(Focus.prompt, s.focus);
+
+    try typeAscii(&s, &cfg, "x");
+    empty = try takePrompt(&s);
+    defer std.testing.allocator.free(empty);
+    try std.testing.expectEqualStrings("x", empty);
+}
+
+test "normal mode slash enters sidebar search and escape exits it" {
+    var cfg = try testConfig();
+    defer cfg.deinit();
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.escape }, &cfg));
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = '/', .text = "/" }, &cfg));
+    try std.testing.expect(s.sidebar_search_active);
+    try std.testing.expectEqual(Focus.sidebar, s.focus);
+
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'c', .text = "c" }, &cfg));
+    try std.testing.expectEqual(@as(usize, 1), s.sidebar_query.buf.realLength());
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.escape }, &cfg));
+    try std.testing.expect(!s.sidebar_search_active);
+    try std.testing.expectEqual(@as(usize, 0), s.sidebar_query.buf.realLength());
+}
+
+test "sidebar search treats letter shortcuts as text input" {
+    var cfg = try testConfig();
+    defer cfg.deinit();
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.escape }, &cfg));
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = '/', .text = "/" }, &cfg));
+
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'j', .text = "j" }, &cfg));
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'k', .text = "k" }, &cfg));
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'a', .text = "a" }, &cfg));
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'd', .text = "d" }, &cfg));
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = '?', .text = "?" }, &cfg));
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'q', .text = "q" }, &cfg));
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = '/', .text = "/" }, &cfg));
+
+    const query = try sidebarSearchQuery(std.testing.allocator, &s);
+    defer std.testing.allocator.free(query);
+    try std.testing.expectEqualStrings("jkad?q/", query);
+    try std.testing.expectEqual(@as(u32, 0), s.sidebar_selected);
+
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.down }, &cfg));
+    try std.testing.expectEqual(@as(u32, 1), s.sidebar_selected);
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.up }, &cfg));
+    try std.testing.expectEqual(@as(u32, 0), s.sidebar_selected);
+}
+
+test "delete confirmation requires repeated delete or enter" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try std.testing.expect(!try requestDelete(&s, "s1"));
+    try std.testing.expect(s.pending_delete_session_id != null);
+    try std.testing.expect(try requestDelete(&s, "s1"));
+    s.clearPendingDelete();
+    try std.testing.expect(!try requestDelete(&s, "s2"));
+    s.clearPendingDelete();
+    try std.testing.expect(s.pending_delete_session_id == null);
+}
+
+test "session switch reset enters insert mode with prompt focus" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    var cfg = try testConfig();
+    defer cfg.deinit();
+
+    try typeAscii(&s, &cfg, "draft prompt");
+    s.mode = .normal;
+    s.focus = .sidebar;
+    s.scroll = timeline_scroll_step;
+    s.sidebar_search_active = true;
+    try s.sidebar_query.insertSliceAtCursor("sql");
+    _ = try requestDelete(&s, "s1");
+
+    s.resetForSessionSwitch();
+
+    const prompt = try takePrompt(&s);
+    defer std.testing.allocator.free(prompt);
+    try std.testing.expectEqualStrings("", prompt);
+    try std.testing.expectEqual(@as(u16, 0), s.scroll);
+    try std.testing.expectEqual(Mode.insert, s.mode);
+    try std.testing.expectEqual(Focus.prompt, s.focus);
+    try std.testing.expect(!s.sidebar_search_active);
+    try std.testing.expectEqual(@as(usize, 0), s.sidebar_query.buf.realLength());
+    try std.testing.expect(s.pending_delete_session_id == null);
 }
 
 test "session shortcuts work away from prompt focus" {
@@ -1769,24 +2345,44 @@ test "session shortcuts work away from prompt focus" {
     var s = State.init(std.testing.allocator);
     defer s.deinit();
 
+    s.mode = .normal;
     s.focus = .timeline;
     s.scroll = timeline_scroll_step;
     try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'j', .text = "j" }, &cfg));
-    try std.testing.expectEqual(@as(u16, 0), s.scroll);
+    try std.testing.expectEqual(Focus.sidebar, s.focus);
+    try std.testing.expectEqual(@as(u32, 1), s.sidebar_selected);
     try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'k', .text = "k" }, &cfg));
-    try std.testing.expectEqual(@as(u16, timeline_scroll_step), s.scroll);
+    try std.testing.expectEqual(@as(u32, 0), s.sidebar_selected);
     try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.down }, &cfg));
-    try std.testing.expectEqual(@as(u16, 0), s.scroll);
+    try std.testing.expectEqual(@as(u32, 1), s.sidebar_selected);
     try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.up }, &cfg));
-    try std.testing.expectEqual(@as(u16, timeline_scroll_step), s.scroll);
+    try std.testing.expectEqual(@as(u32, 0), s.sidebar_selected);
     try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'd', .mods = .{ .ctrl = true } }, &cfg));
     try std.testing.expectEqual(@as(u16, 0), s.scroll);
     try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'u', .mods = .{ .ctrl = true } }, &cfg));
     try std.testing.expectEqual(@as(u16, timeline_scroll_step), s.scroll);
-    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'i', .text = "i" }, &cfg));
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'I', .text = "I" }, &cfg));
     try std.testing.expect(!s.inspector_open);
     try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'p', .text = "p" }, &cfg));
     try std.testing.expectEqual(Focus.prompt, s.focus);
+    try std.testing.expectEqual(Mode.normal, s.mode);
+}
+
+test "session sidebar focus navigates rows and activates selection" {
+    var cfg = try testConfig();
+    defer cfg.deinit();
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    s.mode = .normal;
+    s.focus = .sidebar;
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'j', .text = "j" }, &cfg));
+    try std.testing.expectEqual(@as(u32, 1), s.sidebar_selected);
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.down }, &cfg));
+    try std.testing.expectEqual(@as(u32, 2), s.sidebar_selected);
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'k', .text = "k" }, &cfg));
+    try std.testing.expectEqual(@as(u32, 1), s.sidebar_selected);
+    try std.testing.expectEqual(Outcome.sidebar_activate, try handleKey(&s, .{ .codepoint = vaxis.Key.enter }, &cfg));
 }
 
 test "session layout keeps prompt inside main pane on wide screens" {
@@ -1805,6 +2401,179 @@ test "session layout collapses inspector on narrow screens" {
     try std.testing.expectEqual(@as(u16, 0), layout.inspector_w);
     try std.testing.expect(layout.main_w > 0);
     try std.testing.expectEqual(layout.sidebar_w, layout.main_x);
+}
+
+test "session sidebar rows include project groups and running sessions" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const projects = [_]state.Project{
+        testProject("sqlv", "sqlv", .active),
+        testProject("dojo", "dojo", .active),
+        testProject("pencil", "pencil", .archived),
+    };
+    const sessions = [_]state.Session{
+        testSession("s1", "sqlv", "claude", .running),
+        testSession("s2", "sqlv", "codex", .completed),
+        testSession("s3", "dojo", "claude", .running),
+    };
+    const rows = try buildSidebarRows(a, &s, &projects, &sessions, sessions[0]);
+
+    try std.testing.expectEqual(.section, rows[0].kind);
+    try std.testing.expectEqualStrings("ACTIVE", rows[0].section);
+    try std.testing.expectEqual(.project, rows[1].kind);
+    try std.testing.expectEqualStrings("sqlv", rows[1].project.?.id);
+    try std.testing.expectEqual(.session, rows[2].kind);
+    try std.testing.expectEqualStrings("s1", rows[2].session.?.id);
+    try std.testing.expectEqual(.project, rows[3].kind);
+    try std.testing.expectEqualStrings("dojo", rows[3].project.?.id);
+    try std.testing.expectEqual(.session, rows[4].kind);
+    try std.testing.expectEqualStrings("s3", rows[4].session.?.id);
+}
+
+test "session sidebar activation opens selected session rows only" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const projects = [_]state.Project{
+        testProject("sqlv", "sqlv", .active),
+    };
+    const sessions = [_]state.Session{
+        testSession("s1", "sqlv", "claude", .running),
+        testSession("s2", "sqlv", "codex", .running),
+    };
+
+    s.sidebar_selected = 0;
+    const opened_first = try activateSidebarSelection(a, &s, &projects, &sessions, sessions[0]);
+    try std.testing.expectEqualStrings("s1", opened_first.?);
+
+    s.sidebar_selected = 1;
+    const opened_second = try activateSidebarSelection(a, &s, &projects, &sessions, sessions[0]);
+    try std.testing.expectEqualStrings("s2", opened_second.?);
+}
+
+test "session sidebar search filters session rows fuzzily" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const projects = [_]state.Project{
+        testProject("sqlv", "sqlv", .active),
+        testProject("dojo", "dojo", .active),
+    };
+    const log = [_]state.LogEntry{
+        .{ .timestamp_ms = 0, .kind = .user, .content = "inspect codex integration", .meta = "" },
+    };
+    const sessions = [_]state.Session{
+        testSession("s1", "sqlv", "claude", .running),
+        testSessionWithLog("s2", "dojo", "codex", .running, &log),
+    };
+
+    s.sidebar_search_active = true;
+    try s.sidebar_query.insertSliceAtCursor("inspect");
+    const rows = try buildSidebarRows(a, &s, &projects, &sessions, sessions[0]);
+    try std.testing.expectEqual(@as(u32, 1), sidebarSelectableCount(rows));
+
+    const opened = try activateSidebarSelection(a, &s, &projects, &sessions, sessions[0]);
+    try std.testing.expectEqualStrings("s2", opened.?);
+}
+
+test "sidebarSessionPreview uses first user message and flattens whitespace" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const log = [_]state.LogEntry{
+        .{ .timestamp_ms = 0, .kind = .agent, .content = "booting", .meta = "" },
+        .{ .timestamp_ms = 1, .kind = .user, .content = "Explain\nthis   project", .meta = "" },
+        .{ .timestamp_ms = 2, .kind = .user, .content = "later prompt", .meta = "" },
+    };
+    const preview = try sidebarSessionPreview(a, testSessionWithLog("s1", "sqlv", "claude", .running, &log));
+    try std.testing.expectEqualStrings("Explain this project", preview);
+}
+
+test "sidebarSessionPreview falls back to title then status then default" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var session = testSession("s1", "sqlv", "claude", .running);
+    session.title = "custom title";
+    session.status_text = "starting";
+    const title_preview = try sidebarSessionPreview(a, session);
+    try std.testing.expectEqualStrings("custom title", title_preview);
+
+    session.title = "";
+    const status_preview = try sidebarSessionPreview(a, session);
+    try std.testing.expectEqualStrings("starting", status_preview);
+
+    session.status_text = "";
+    const default_preview = try sidebarSessionPreview(a, session);
+    try std.testing.expectEqualStrings("(no initial task)", default_preview);
+}
+
+test "sessionMatchesQuery follows visible sidebar content" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const project = testProject("sqlv", "SQLite Viewer", .active);
+    var session = testSession("s1", "sqlv", "claude", .running);
+    session.title = "schema work";
+    session.status_text = "starting up";
+    const log = [_]state.LogEntry{
+        .{ .timestamp_ms = 1, .kind = .user, .content = "Explain the parser layout", .meta = "" },
+    };
+    session.log = &log;
+
+    try std.testing.expect(try sessionMatchesQuery(a, session, project, "claude"));
+    try std.testing.expect(try sessionMatchesQuery(a, session, project, "parser"));
+    try std.testing.expect(try sessionMatchesQuery(a, session, project, "sqlite"));
+    try std.testing.expect(!(try sessionMatchesQuery(a, session, project, "starting")));
+}
+
+fn testProject(id: []const u8, name: []const u8, status: state.ProjectStatus) state.Project {
+    return .{
+        .id = id,
+        .name = name,
+        .path = "/tmp",
+        .status = status,
+        .active_sessions = 0,
+        .archived_sessions = 0,
+        .touched_at_ms = 0,
+    };
+}
+
+fn testSession(id: []const u8, project_id: []const u8, backend: []const u8, status: state.SessionStatus) state.Session {
+    return .{
+        .id = id,
+        .project_id = project_id,
+        .title = "test",
+        .model = "opus-4.6",
+        .backend = backend,
+        .branch = "main",
+        .status = status,
+        .status_text = "working",
+        .progress = 0,
+        .started_at_ms = 0,
+        .updated_at_ms = 0,
+        .tokens = 0,
+        .log = &.{},
+    };
+}
+
+fn testSessionWithLog(id: []const u8, project_id: []const u8, backend: []const u8, status: state.SessionStatus, log: []const state.LogEntry) state.Session {
+    var sess = testSession(id, project_id, backend, status);
+    sess.log = log;
+    return sess;
 }
 
 test "clippedText respects requested width" {

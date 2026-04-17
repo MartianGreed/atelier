@@ -58,14 +58,14 @@ fn printHelp() void {
         \\                                (~/.atelier/config.yaml).
         \\  config check                  Validate the YAML config and report
         \\                                how many keybindings parsed per scope.
-        \\  state check                   Ensure ~/.atelier is seeded and report
-        \\                                project / session counts on disk.
+        \\  state check                   Inspect ~/.atelier, clean known demo
+        \\                                data, and report project / session counts.
         \\  agents [names…]               Probe installed coding-agent CLIs
         \\                                (default: claude, codex, opencode).
         \\
         \\FILES
         \\  ~/.atelier/config.yaml        User config (keymap, terminal, defaults).
-        \\  ~/.atelier/projects.json      Seeded / user-created projects.
+        \\  ~/.atelier/projects.json      Optional legacy metadata (ignored for UI).
         \\  ~/.atelier/sessions/*.json    One file per session, log appended live.
         \\
         \\KEYS IN THE TUI
@@ -125,7 +125,7 @@ pub fn main() !void {
 
     var jp = try state.JsonProvider.init(allocator, paths.dir);
     defer jp.deinit();
-    try jp.ensureSeeded();
+    try jp.cleanupSeedData();
     const provider = jp.provider();
 
     try runTui(allocator, &cfg, provider);
@@ -173,9 +173,9 @@ fn runStateSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void 
             \\atelier state — inspect the on-disk state
             \\
             \\USAGE
-            \\  atelier state check    Create ~/.atelier if missing, seed default
-            \\                         projects and sessions on first run, and
-            \\                         report the counts found on disk.
+            \\  atelier state check    Inspect ~/.atelier, remove known demo
+            \\                         seed data if present, and report the
+            \\                         counts found on disk.
             \\
         , .{});
         return;
@@ -189,7 +189,7 @@ fn runStateSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void 
     defer allocator.free(paths.dir);
     var jp = try state.JsonProvider.init(allocator, paths.dir);
     defer jp.deinit();
-    try jp.ensureSeeded();
+    try jp.cleanupSeedData();
     const sp = jp.provider();
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -299,7 +299,7 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                 // Global bindings are safe to handle before screen-specific
                 // input. Scope-local bindings are dispatched by the active
                 // screen so text fields can decide whether typing wins.
-                if (!plainTextBelongsToSessionPrompt(route, &ss, key)) {
+                if (!screenOwnsKeyBeforeGlobal(route, &ns, &ss, key)) {
                     if (cfg.lookup(.global, key)) |action| switch (action) {
                         .quit => break :tui_loop,
                         .new_session => {
@@ -368,16 +368,23 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                             .submit => {
                                 var arena = std.heap.ArenaAllocator.init(allocator);
                                 defer arena.deinit();
-                                const session = new_session.buildSession(arena.allocator(), &ns) catch {
+                                const submission = new_session.buildSubmission(arena.allocator(), &ns) catch {
                                     route = .dashboard;
                                     continue;
                                 };
-                                sp.createSession(session) catch {
+                                const launched_id = launchNewSession(
+                                    allocator,
+                                    sp,
+                                    &reg,
+                                    &mock_adapter,
+                                    &claude_a,
+                                    submission,
+                                ) catch {
                                     route = .dashboard;
                                     continue;
                                 };
                                 if (current_session_id) |old| allocator.free(old);
-                                current_session_id = allocator.dupe(u8, session.id) catch null;
+                                current_session_id = launched_id;
                                 ss.reset();
                                 route = .session;
                             },
@@ -388,6 +395,83 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                         switch (r) {
                             .none => {},
                             .back => route = .dashboard,
+                            .sidebar_activate => {
+                                if (current_session_id) |current_id| {
+                                    var arena = std.heap.ArenaAllocator.init(allocator);
+                                    defer arena.deinit();
+                                    const a = arena.allocator();
+                                    const maybe = sp.getSession(a, current_id) catch null;
+                                    if (maybe) |sess| {
+                                        const projects = sp.listProjects(a) catch &.{};
+                                        const sessions = sp.listSessions(a, null) catch &.{};
+                                        if (session_screen.activateSidebarSelection(a, &ss, projects, sessions, sess) catch null) |next_id| {
+                                            if (!std.mem.eql(u8, next_id, current_id)) {
+                                                if (current_session_id) |old| allocator.free(old);
+                                                current_session_id = allocator.dupe(u8, next_id) catch null;
+                                                ss.resetForSessionSwitch();
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            .create_sub_session => {
+                                if (current_session_id) |current_id| {
+                                    var arena = std.heap.ArenaAllocator.init(allocator);
+                                    defer arena.deinit();
+                                    const a = arena.allocator();
+                                    const maybe = sp.getSession(a, current_id) catch null;
+                                    if (maybe) |sess| {
+                                        const projects = sp.listProjects(a) catch &.{};
+                                        const sessions = sp.listSessions(a, null) catch &.{};
+                                        if (session_screen.selectedSidebarSessionId(a, &ss, projects, sessions, sess) catch null) |selected_id| {
+                                            if (sp.getSession(a, selected_id) catch null) |selected| {
+                                                ns.reset();
+                                                ns.prefillFromSession(selected) catch continue;
+                                                route = .new_session;
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            .delete_session_requested => {
+                                if (current_session_id) |current_id| {
+                                    var arena = std.heap.ArenaAllocator.init(allocator);
+                                    defer arena.deinit();
+                                    const a = arena.allocator();
+                                    const maybe = sp.getSession(a, current_id) catch null;
+                                    if (maybe) |sess| {
+                                        const projects = sp.listProjects(a) catch &.{};
+                                        const sessions = sp.listSessions(a, null) catch &.{};
+                                        if (session_screen.selectedSidebarSessionId(a, &ss, projects, sessions, sess) catch null) |selected_id| {
+                                            const selected = sp.getSession(a, selected_id) catch null;
+                                            if (try session_screen.requestDelete(&ss, selected_id)) {
+                                                sp.deleteSession(selected_id) catch |e| {
+                                                    std.log.warn("session delete failed: {s}", .{@errorName(e)});
+                                                    continue;
+                                                };
+                                                ss.clearPendingDelete();
+                                                setToast(&toast_text, &toast_until_ms, toast_ms, "Session deleted");
+                                                if (std.mem.eql(u8, selected_id, current_id)) {
+                                                    const remaining = sp.listSessions(a, null) catch &.{};
+                                                    const replacement = nextSessionAfterDelete(remaining, selected, selected_id);
+                                                    if (replacement) |next_id| {
+                                                        if (current_session_id) |old| allocator.free(old);
+                                                        current_session_id = allocator.dupe(u8, next_id) catch null;
+                                                        ss.resetForSessionSwitch();
+                                                    } else {
+                                                        if (current_session_id) |old| allocator.free(old);
+                                                        current_session_id = null;
+                                                        ss.reset();
+                                                        route = .dashboard;
+                                                    }
+                                                }
+                                            } else {
+                                                setToast(&toast_text, &toast_until_ms, toast_ms, "Press d again or Enter to delete selected session");
+                                            }
+                                        }
+                                    }
+                                }
+                            },
                             .submit => {
                                 if (current_session_id) |id| {
                                     const prompt = session_screen.takePrompt(&ss) catch continue;
@@ -483,10 +567,25 @@ fn setToast(dest: *[]const u8, until_ms: *i64, duration_ms: i64, msg: []const u8
     until_ms.* = std.time.milliTimestamp() + duration_ms;
 }
 
-fn plainTextBelongsToSessionPrompt(route: Route, ss: *const session_screen.State, key: vaxis.Key) bool {
-    if (route != .session or ss.focus != .prompt) return false;
-    if (key.text == null) return false;
-    return !key.mods.ctrl and !key.mods.alt and !key.mods.super and !key.mods.meta and !key.mods.hyper;
+fn screenOwnsKeyBeforeGlobal(route: Route, ns: *const new_session.State, ss: *const session_screen.State, key: vaxis.Key) bool {
+    return switch (route) {
+        .dashboard => false,
+        .new_session => new_session.ownsKeyBeforeGlobal(ns, key),
+        .session => session_screen.ownsKeyBeforeGlobal(ss, key),
+    };
+}
+
+fn nextSessionAfterDelete(sessions: []const state.Session, deleted: ?state.Session, deleted_id: []const u8) ?[]const u8 {
+    if (deleted) |d| {
+        for (sessions) |s| {
+            if (std.mem.eql(u8, s.id, deleted_id)) continue;
+            if (std.mem.eql(u8, s.project_id, d.project_id)) return s.id;
+        }
+    }
+    for (sessions) |s| {
+        if (!std.mem.eql(u8, s.id, deleted_id)) return s.id;
+    }
+    return null;
 }
 
 fn drawToast(root: vaxis.Window, p: theme.Palette, text: []const u8) void {
@@ -652,6 +751,22 @@ fn pickBackend(
     return mock_a.backend();
 }
 
+fn launchNewSession(
+    gpa: std.mem.Allocator,
+    sp: state.StateProvider,
+    reg: *registry_mod.Registry,
+    mock_a: *mock.Adapter,
+    claude_a: *claude_adapter.Adapter,
+    submission: new_session.BuildSubmission,
+) ![]u8 {
+    try sp.createSession(submission.session);
+    if (submission.initial_task.len > 0) {
+        const backend = pickBackend(reg, mock_a, claude_a, sp, gpa, submission.session.id);
+        try backend.runTurn(sp, submission.session.id, submission.initial_task);
+    }
+    return try gpa.dupe(u8, submission.session.id);
+}
+
 fn runningSessionCount(gpa: std.mem.Allocator, sp: state.StateProvider) u32 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -685,15 +800,138 @@ fn capitalizeOwned(a: std.mem.Allocator, name: []const u8) ![]const u8 {
     return buf;
 }
 
-test "session prompt keeps plain text ahead of global shortcuts" {
+test "session insert mode keeps prompt keys ahead of global shortcuts" {
+    var ns = new_session.State.init(std.testing.allocator);
+    defer ns.deinit();
     var ss = session_screen.State.init(std.testing.allocator);
     defer ss.deinit();
 
-    try std.testing.expect(plainTextBelongsToSessionPrompt(.session, &ss, .{ .codepoint = 'q', .text = "q" }));
-    try std.testing.expect(plainTextBelongsToSessionPrompt(.session, &ss, .{ .codepoint = '?', .text = "?" }));
-    try std.testing.expect(!plainTextBelongsToSessionPrompt(.dashboard, &ss, .{ .codepoint = 'q', .text = "q" }));
-    try std.testing.expect(!plainTextBelongsToSessionPrompt(.session, &ss, .{ .codepoint = 'n', .text = "n", .mods = .{ .ctrl = true } }));
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'q', .text = "q" }));
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = '?', .text = "?" }));
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = vaxis.Key.escape }));
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'c', .mods = .{ .ctrl = true } }));
+    try std.testing.expect(!screenOwnsKeyBeforeGlobal(.dashboard, &ns, &ss, .{ .codepoint = 'q', .text = "q" }));
+    try std.testing.expect(!screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'n', .text = "n", .mods = .{ .ctrl = true } }));
 
-    ss.focus = .timeline;
-    try std.testing.expect(!plainTextBelongsToSessionPrompt(.session, &ss, .{ .codepoint = 'q', .text = "q" }));
+    ss.mode = .normal;
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = '/', .text = "/" }));
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'j', .text = "j" }));
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'a', .text = "a" }));
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'd', .text = "d" }));
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = vaxis.Key.enter }));
+    try std.testing.expect(!screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'q', .text = "q" }));
+    try std.testing.expect(!screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'c', .mods = .{ .ctrl = true } }));
+}
+
+test "new session text fields keep typing keys ahead of global shortcuts" {
+    var ns = new_session.State.init(std.testing.allocator);
+    defer ns.deinit();
+    var ss = session_screen.State.init(std.testing.allocator);
+    defer ss.deinit();
+
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.new_session, &ns, &ss, .{ .codepoint = 'q', .text = "q" }));
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.new_session, &ns, &ss, .{ .codepoint = '?', .text = "?" }));
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.new_session, &ns, &ss, .{ .codepoint = vaxis.Key.tab }));
+    try std.testing.expect(!screenOwnsKeyBeforeGlobal(.new_session, &ns, &ss, .{ .codepoint = 'n', .mods = .{ .ctrl = true } }));
+
+    ns.focused = .model;
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.new_session, &ns, &ss, .{ .codepoint = vaxis.Key.right }));
+    try std.testing.expect(!screenOwnsKeyBeforeGlobal(.new_session, &ns, &ss, .{ .codepoint = 'q', .text = "q" }));
+}
+
+test "launchNewSession sends initial task through backend once" {
+    const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-launch-new-session" });
+    defer std.testing.allocator.free(tmp_base);
+    std.fs.cwd().deleteTree(tmp_base) catch {};
+
+    var jp = try state.JsonProvider.init(std.testing.allocator, tmp_base);
+    defer jp.deinit();
+    const sp = jp.provider();
+
+    var reg = registry_mod.Registry.init(std.testing.allocator);
+    defer reg.deinit();
+    var mock_adapter = mock.Adapter.init(std.testing.allocator);
+    var claude_a = claude_adapter.Adapter.init(std.testing.allocator, "definitely-not-a-real-claude-bin", &.{});
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const submission: new_session.BuildSubmission = .{
+        .session = .{
+            .id = "s-new-1",
+            .project_id = "dojo",
+            .title = "dojo — new session",
+            .model = "opus-4.6",
+            .backend = "mock",
+            .branch = "main",
+            .status = .running,
+            .status_text = "starting up…",
+            .progress = 0,
+            .started_at_ms = 1,
+            .updated_at_ms = 1,
+            .tokens = 0,
+            .log = &.{},
+        },
+        .initial_task = "explain the project layout",
+    };
+
+    const launched_id = try launchNewSession(a, sp, &reg, &mock_adapter, &claude_a, submission);
+    try std.testing.expectEqualStrings("s-new-1", launched_id);
+
+    var read_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer read_arena.deinit();
+    const session = (try sp.getSession(read_arena.allocator(), "s-new-1")) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 5), session.log.len);
+    try std.testing.expectEqual(state.LogKind.user, session.log[0].kind);
+    try std.testing.expectEqualStrings("explain the project layout", session.log[0].content);
+    try std.testing.expectEqual(state.LogKind.reasoning, session.log[1].kind);
+
+    var user_count: usize = 0;
+    for (session.log) |entry| {
+        if (entry.kind == .user and std.mem.eql(u8, entry.content, "explain the project layout")) user_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), user_count);
+}
+
+test "launchNewSession with blank initial task only creates session" {
+    const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-launch-new-session-blank" });
+    defer std.testing.allocator.free(tmp_base);
+    std.fs.cwd().deleteTree(tmp_base) catch {};
+
+    var jp = try state.JsonProvider.init(std.testing.allocator, tmp_base);
+    defer jp.deinit();
+    const sp = jp.provider();
+
+    var reg = registry_mod.Registry.init(std.testing.allocator);
+    defer reg.deinit();
+    var mock_adapter = mock.Adapter.init(std.testing.allocator);
+    var claude_a = claude_adapter.Adapter.init(std.testing.allocator, "definitely-not-a-real-claude-bin", &.{});
+
+    const submission: new_session.BuildSubmission = .{
+        .session = .{
+            .id = "s-new-blank",
+            .project_id = "dojo",
+            .title = "dojo — new session",
+            .model = "opus-4.6",
+            .backend = "mock",
+            .branch = "main",
+            .status = .running,
+            .status_text = "",
+            .progress = 0,
+            .started_at_ms = 1,
+            .updated_at_ms = 1,
+            .tokens = 0,
+            .log = &.{},
+        },
+        .initial_task = "",
+    };
+
+    const launched_id = try launchNewSession(std.testing.allocator, sp, &reg, &mock_adapter, &claude_a, submission);
+    defer std.testing.allocator.free(launched_id);
+    try std.testing.expectEqualStrings("s-new-blank", launched_id);
+
+    var read_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer read_arena.deinit();
+    const session = (try sp.getSession(read_arena.allocator(), "s-new-blank")) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), session.log.len);
 }

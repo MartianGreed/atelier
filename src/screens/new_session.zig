@@ -67,12 +67,53 @@ pub const State = struct {
         self.focused = .project;
         self.selected_model = 0;
     }
+
+    pub fn prefillFromSession(self: *State, session: state.Session) !void {
+        self.project.clearAndFree();
+        self.task.clearAndFree();
+        try self.project.insertSliceAtCursor(session.project_id);
+        self.selected_model = 0;
+        for (models, 0..) |m, idx| {
+            if (std.mem.eql(u8, m.id, session.model)) {
+                self.selected_model = @intCast(idx);
+                break;
+            }
+        }
+        if (!std.mem.eql(u8, models[self.selected_model].id, session.model)) {
+            for (models, 0..) |m, idx| {
+                if (std.mem.eql(u8, m.backend, session.backend)) {
+                    self.selected_model = @intCast(idx);
+                    break;
+                }
+            }
+        }
+        self.focused = .task;
+    }
 };
 
 pub const SubmitOutcome = enum { none, cancel, submit };
 
 pub const KeyResult = struct {
     outcome: SubmitOutcome = .none,
+};
+
+pub fn ownsKeyBeforeGlobal(s: *const State, key: vaxis.Key) bool {
+    if (key.matches(vaxis.Key.escape, .{})) return true;
+    if (key.matches(vaxis.Key.enter, .{}) or key.matches(vaxis.Key.enter, .{ .ctrl = true })) return true;
+    if (key.matches(vaxis.Key.tab, .{}) or key.matches(vaxis.Key.tab, .{ .shift = true })) return true;
+
+    return switch (s.focused) {
+        .project, .task => widgets.textInputOwnsKey(key),
+        .model => key.matches(vaxis.Key.right, .{}) or
+            key.matches('l', .{}) or
+            key.matches(vaxis.Key.left, .{}) or
+            key.matches('h', .{}),
+    };
+}
+
+pub const BuildSubmission = struct {
+    session: state.Session,
+    initial_task: []const u8,
 };
 
 /// Route key events to the form. Returns `.submit` on Enter or Ctrl+Enter
@@ -116,9 +157,10 @@ pub fn handleKey(s: *State, key: vaxis.Key) !KeyResult {
     return .{};
 }
 
-/// Build a Session from the current form state. Caller owns all nested
-/// strings via `a` (typically the same arena that's used for the screen).
-pub fn buildSession(a: std.mem.Allocator, s: *State) !state.Session {
+/// Build a session submission from the current form state. Caller owns all
+/// nested strings via `a` (typically the same arena that's used for the
+/// screen).
+pub fn buildSubmission(a: std.mem.Allocator, s: *State) !BuildSubmission {
     const project_text = try s.project.toOwnedSlice();
     defer s.allocator.free(project_text);
     const task_text = try s.task.toOwnedSlice();
@@ -126,6 +168,7 @@ pub fn buildSession(a: std.mem.Allocator, s: *State) !state.Session {
 
     const trimmed_project = std.mem.trim(u8, project_text, " \t\n");
     const project_id = if (trimmed_project.len > 0) trimmed_project else "scratch";
+    const trimmed_task = std.mem.trim(u8, task_text, " \t\r\n");
 
     const m = models[s.selected_model];
     const now = std.time.milliTimestamp();
@@ -133,29 +176,23 @@ pub fn buildSession(a: std.mem.Allocator, s: *State) !state.Session {
     var id_buf: [32]u8 = undefined;
     const id = try std.fmt.bufPrint(&id_buf, "s-{x}", .{std.crypto.random.int(u32)});
 
-    const log_entry = state.LogEntry{
-        .timestamp_ms = now,
-        .kind = .user,
-        .content = try a.dupe(u8, if (task_text.len > 0) task_text else "(no initial task)"),
-        .meta = "",
-    };
-    const log_slice = try a.alloc(state.LogEntry, 1);
-    log_slice[0] = log_entry;
-
     return .{
-        .id = try a.dupe(u8, id),
-        .project_id = try a.dupe(u8, project_id),
-        .title = try std.fmt.allocPrint(a, "{s} — new session", .{project_id}),
-        .model = try a.dupe(u8, m.id),
-        .backend = try a.dupe(u8, m.backend),
-        .branch = try a.dupe(u8, "main"),
-        .status = .running,
-        .status_text = try a.dupe(u8, "starting up…"),
-        .progress = 0.0,
-        .started_at_ms = now,
-        .updated_at_ms = now,
-        .tokens = 0,
-        .log = log_slice,
+        .session = .{
+            .id = try a.dupe(u8, id),
+            .project_id = try a.dupe(u8, project_id),
+            .title = try std.fmt.allocPrint(a, "{s} — new session", .{project_id}),
+            .model = try a.dupe(u8, m.id),
+            .backend = try a.dupe(u8, m.backend),
+            .branch = try a.dupe(u8, "main"),
+            .status = .running,
+            .status_text = try a.dupe(u8, if (trimmed_task.len > 0) "starting up…" else ""),
+            .progress = 0.0,
+            .started_at_ms = now,
+            .updated_at_ms = now,
+            .tokens = 0,
+            .log = &.{},
+        },
+        .initial_task = try a.dupe(u8, trimmed_task),
     };
 }
 
@@ -436,4 +473,92 @@ fn drawTaskInput(body: vaxis.Window, x: u16, w: u16, y: u16, p: theme.Palette, s
             widgets.printLeft(input_win, 0, @intCast(first.len), &seg2);
         }
     }
+}
+
+test "prefillFromSession copies project and model then focuses task" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try s.prefillFromSession(.{
+        .id = "s1",
+        .project_id = "dojo",
+        .title = "dojo task",
+        .model = "sonnet-4.6",
+        .backend = "claude",
+        .branch = "main",
+        .status = .running,
+        .status_text = "",
+        .progress = 0,
+        .started_at_ms = 0,
+        .updated_at_ms = 0,
+        .tokens = 0,
+        .log = &.{},
+    });
+
+    const project = try s.project.toOwnedSlice();
+    defer std.testing.allocator.free(project);
+    try std.testing.expectEqualStrings("dojo", project);
+    try std.testing.expectEqual(@as(u8, 1), s.selected_model);
+    try std.testing.expectEqual(Block.task, s.focused);
+}
+
+test "text inputs own typing keys before globals in new session" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try std.testing.expect(ownsKeyBeforeGlobal(&s, .{ .codepoint = 'q', .text = "q" }));
+    try std.testing.expect(ownsKeyBeforeGlobal(&s, .{ .codepoint = '?', .text = "?" }));
+    try std.testing.expect(ownsKeyBeforeGlobal(&s, .{ .codepoint = vaxis.Key.backspace }));
+    try std.testing.expect(ownsKeyBeforeGlobal(&s, .{ .codepoint = vaxis.Key.tab }));
+    try std.testing.expect(!ownsKeyBeforeGlobal(&s, .{ .codepoint = 'n', .mods = .{ .ctrl = true } }));
+
+    s.focused = .task;
+    try std.testing.expect(ownsKeyBeforeGlobal(&s, .{ .codepoint = '/', .text = "/" }));
+    try std.testing.expect(ownsKeyBeforeGlobal(&s, .{ .codepoint = 'd', .mods = .{ .alt = true } }));
+}
+
+test "model picker owns its local navigation keys only" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    s.focused = .model;
+    try std.testing.expect(ownsKeyBeforeGlobal(&s, .{ .codepoint = vaxis.Key.right }));
+    try std.testing.expect(ownsKeyBeforeGlobal(&s, .{ .codepoint = 'h', .text = "h" }));
+    try std.testing.expect(!ownsKeyBeforeGlobal(&s, .{ .codepoint = 'q', .text = "q" }));
+}
+
+test "buildSubmission returns empty log and trimmed initial task" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try s.project.insertSliceAtCursor("dojo");
+    try s.task.insertSliceAtCursor("  explain this project  ");
+    s.selected_model = 1;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const built = try buildSubmission(arena.allocator(), &s);
+
+    try std.testing.expectEqualStrings("dojo", built.session.project_id);
+    try std.testing.expectEqualStrings("sonnet-4.6", built.session.model);
+    try std.testing.expectEqualStrings("claude", built.session.backend);
+    try std.testing.expectEqualStrings("starting up…", built.session.status_text);
+    try std.testing.expectEqual(@as(usize, 0), built.session.log.len);
+    try std.testing.expectEqualStrings("explain this project", built.initial_task);
+}
+
+test "buildSubmission leaves blank initial task unsent" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try s.project.insertSliceAtCursor("dojo");
+    try s.task.insertSliceAtCursor("   \n\t  ");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const built = try buildSubmission(arena.allocator(), &s);
+
+    try std.testing.expectEqualStrings("", built.initial_task);
+    try std.testing.expectEqualStrings("", built.session.status_text);
+    try std.testing.expectEqual(@as(usize, 0), built.session.log.len);
 }

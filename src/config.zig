@@ -21,6 +21,12 @@ pub const Action = enum {
     submit,
     cancel,
     // session
+    enter_insert,
+    search_sessions,
+    create_sub_session,
+    delete_session,
+    next_session,
+    prev_session,
     toggle_inspector,
     focus_prompt,
     focus_timeline,
@@ -122,12 +128,17 @@ const dashboard_fallback_bindings = [_]Binding{
 };
 
 const session_fallback_bindings = [_]Binding{
-    .{ .codepoint = 'j', .mods = .{}, .action = .scroll_down, .display = "j" },
-    .{ .codepoint = vaxis.Key.down, .mods = .{}, .action = .scroll_down, .display = "down" },
+    .{ .codepoint = 'i', .mods = .{}, .action = .enter_insert, .display = "i" },
+    .{ .codepoint = '/', .mods = .{}, .action = .search_sessions, .display = "/" },
+    .{ .codepoint = 'a', .mods = .{}, .action = .create_sub_session, .display = "a" },
+    .{ .codepoint = 'd', .mods = .{}, .action = .delete_session, .display = "d" },
+    .{ .codepoint = 'j', .mods = .{}, .action = .next_session, .display = "j" },
+    .{ .codepoint = vaxis.Key.down, .mods = .{}, .action = .next_session, .display = "down" },
     .{ .codepoint = 'd', .mods = .{ .ctrl = true }, .action = .scroll_down, .display = "ctrl+d" },
-    .{ .codepoint = 'k', .mods = .{}, .action = .scroll_up, .display = "k" },
-    .{ .codepoint = vaxis.Key.up, .mods = .{}, .action = .scroll_up, .display = "up" },
+    .{ .codepoint = 'k', .mods = .{}, .action = .prev_session, .display = "k" },
+    .{ .codepoint = vaxis.Key.up, .mods = .{}, .action = .prev_session, .display = "up" },
     .{ .codepoint = 'u', .mods = .{ .ctrl = true }, .action = .scroll_up, .display = "ctrl+u" },
+    .{ .codepoint = vaxis.Key.enter, .mods = .{}, .action = .open_item, .display = "enter" },
 };
 
 fn fallbackBindings(scope: Scope) []const Binding {
@@ -390,7 +401,7 @@ test "parses minimal keymap" {
         \\    quit: "q"
         \\    new_session: "ctrl+n"
         \\  session:
-        \\    toggle_inspector: "i"
+        \\    toggle_inspector: "I"
         \\
     ;
     var cfg = try parse(std.testing.allocator, src);
@@ -515,13 +526,23 @@ test "session falls back to vi and arrow scrolling bindings" {
     const k_k: vaxis.Key = .{ .codepoint = 'k', .text = "k" };
     const k_up: vaxis.Key = .{ .codepoint = vaxis.Key.up };
     const k_ctrl_u: vaxis.Key = .{ .codepoint = 'u', .mods = .{ .ctrl = true } };
+    const k_enter: vaxis.Key = .{ .codepoint = vaxis.Key.enter };
+    const k_i: vaxis.Key = .{ .codepoint = 'i', .text = "i" };
+    const k_slash: vaxis.Key = .{ .codepoint = '/', .text = "/" };
+    const k_a: vaxis.Key = .{ .codepoint = 'a', .text = "a" };
+    const k_d: vaxis.Key = .{ .codepoint = 'd', .text = "d" };
 
-    try std.testing.expectEqual(@as(?Action, .scroll_down), cfg.lookup(.session, k_j));
-    try std.testing.expectEqual(@as(?Action, .scroll_down), cfg.lookup(.session, k_down));
+    try std.testing.expectEqual(@as(?Action, .enter_insert), cfg.lookup(.session, k_i));
+    try std.testing.expectEqual(@as(?Action, .search_sessions), cfg.lookup(.session, k_slash));
+    try std.testing.expectEqual(@as(?Action, .create_sub_session), cfg.lookup(.session, k_a));
+    try std.testing.expectEqual(@as(?Action, .delete_session), cfg.lookup(.session, k_d));
+    try std.testing.expectEqual(@as(?Action, .next_session), cfg.lookup(.session, k_j));
+    try std.testing.expectEqual(@as(?Action, .next_session), cfg.lookup(.session, k_down));
     try std.testing.expectEqual(@as(?Action, .scroll_down), cfg.lookup(.session, k_ctrl_d));
-    try std.testing.expectEqual(@as(?Action, .scroll_up), cfg.lookup(.session, k_k));
-    try std.testing.expectEqual(@as(?Action, .scroll_up), cfg.lookup(.session, k_up));
+    try std.testing.expectEqual(@as(?Action, .prev_session), cfg.lookup(.session, k_k));
+    try std.testing.expectEqual(@as(?Action, .prev_session), cfg.lookup(.session, k_up));
     try std.testing.expectEqual(@as(?Action, .scroll_up), cfg.lookup(.session, k_ctrl_u));
+    try std.testing.expectEqual(@as(?Action, .open_item), cfg.lookup(.session, k_enter));
 }
 
 test "dashboard user bindings override built-in essentials" {

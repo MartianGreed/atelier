@@ -92,3 +92,30 @@ pub fn progressBar(
 pub fn dotSegment(color: theme.Color, bg: theme.Color) vaxis.Segment {
     return .{ .text = "● ", .style = .{ .fg = color, .bg = bg } };
 }
+
+/// Mirrors the key patterns handled by vaxis' TextInput widget so screens can
+/// give focused text inputs precedence before global shortcuts fire.
+pub fn textInputOwnsKey(key: vaxis.Key) bool {
+    const plain_text = key.text != null and !key.mods.ctrl and !key.mods.super and !key.mods.meta and !key.mods.hyper;
+    return key.matches(vaxis.Key.backspace, .{}) or
+        key.matches(vaxis.Key.delete, .{}) or
+        key.matches('d', .{ .ctrl = true }) or
+        key.matches(vaxis.Key.left, .{}) or
+        key.matches('b', .{ .ctrl = true }) or
+        key.matches(vaxis.Key.right, .{}) or
+        key.matches('f', .{ .ctrl = true }) or
+        key.matches('a', .{ .ctrl = true }) or
+        key.matches(vaxis.Key.home, .{}) or
+        key.matches('e', .{ .ctrl = true }) or
+        key.matches(vaxis.Key.end, .{}) or
+        key.matches('k', .{ .ctrl = true }) or
+        key.matches('u', .{ .ctrl = true }) or
+        key.matches('b', .{ .alt = true }) or
+        key.matches(vaxis.Key.left, .{ .alt = true }) or
+        key.matches('f', .{ .alt = true }) or
+        key.matches(vaxis.Key.right, .{ .alt = true }) or
+        key.matches(vaxis.Key.backspace, .{ .alt = true }) or
+        key.matches('w', .{ .ctrl = true }) or
+        key.matches('d', .{ .alt = true }) or
+        plain_text;
+}

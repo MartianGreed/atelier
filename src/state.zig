@@ -1,5 +1,5 @@
 //! State layer: typed domain, a `StateProvider` vtable, and a JSON-file
-//! backend that reads/writes `~/.atelier/{projects.json,sessions/<id>.json}`.
+//! backend that reads/writes `~/.atelier/sessions/<id>.json`.
 //! Callers pass an arena allocator for reads; all returned slices and
 //! nested strings are owned by that arena and freed on `arena.deinit()`.
 
@@ -57,6 +57,7 @@ pub const StateProvider = struct {
         getSession: *const fn (*anyopaque, Allocator, []const u8) anyerror!?Session,
         upsertProject: *const fn (*anyopaque, Project) anyerror!void,
         createSession: *const fn (*anyopaque, Session) anyerror!void,
+        deleteSession: *const fn (*anyopaque, []const u8) anyerror!void,
         appendLog: *const fn (*anyopaque, []const u8, LogEntry) anyerror!void,
     };
 
@@ -74,6 +75,9 @@ pub const StateProvider = struct {
     }
     pub fn createSession(self: StateProvider, s: Session) !void {
         return self.vt.createSession(self.ptr, s);
+    }
+    pub fn deleteSession(self: StateProvider, session_id: []const u8) !void {
+        return self.vt.deleteSession(self.ptr, session_id);
     }
     pub fn appendLog(self: StateProvider, session_id: []const u8, e: LogEntry) !void {
         return self.vt.appendLog(self.ptr, session_id, e);
@@ -106,15 +110,10 @@ pub const JsonProvider = struct {
         return .{ .ptr = self, .vt = &vtable };
     }
 
-    /// If `projects.json` does not exist, populate the store with realistic
-    /// seed data so the Dashboard has something to render on first run.
-    pub fn ensureSeeded(self: *JsonProvider) !void {
-        const path = try projectsPath(self.gpa, self.base_dir);
-        defer self.gpa.free(path);
-        std.fs.cwd().access(path, .{}) catch |err| switch (err) {
-            error.FileNotFound => try writeSeed(self),
-            else => return err,
-        };
+    /// Remove the old placeholder dataset from ~/.atelier.
+    pub fn cleanupSeedData(self: *JsonProvider) !void {
+        try cleanupSeedSessions(self.gpa, self.base_dir);
+        try cleanupSeedProjects(self.gpa, self.base_dir);
     }
 
     // ── vtable ────
@@ -125,6 +124,7 @@ pub const JsonProvider = struct {
         .getSession = getSessionImpl,
         .upsertProject = upsertProjectImpl,
         .createSession = createSessionImpl,
+        .deleteSession = deleteSessionImpl,
         .appendLog = appendLogImpl,
     };
 
@@ -134,11 +134,8 @@ pub const JsonProvider = struct {
 
     fn listProjectsImpl(ptr: *anyopaque, a: Allocator) anyerror![]Project {
         const s = cast(ptr);
-        const path = try projectsPath(a, s.base_dir);
-        return readJsonSlice(Project, a, path) catch |err| switch (err) {
-            error.FileNotFound => return &.{},
-            else => err,
-        };
+        const sessions = try listSessionsImpl(ptr, a, null);
+        return try deriveProjects(a, s.base_dir, sessions);
     }
 
     fn listSessionsImpl(ptr: *anyopaque, a: Allocator, project_id: ?[]const u8) anyerror![]Session {
@@ -213,6 +210,17 @@ pub const JsonProvider = struct {
         try writeJson(s.gpa, a, path, session);
     }
 
+    fn deleteSessionImpl(ptr: *anyopaque, session_id: []const u8) anyerror!void {
+        const s = cast(ptr);
+        var arena = std.heap.ArenaAllocator.init(s.gpa);
+        defer arena.deinit();
+        const path = try sessionPath(arena.allocator(), s.base_dir, session_id);
+        std.fs.cwd().deleteFile(path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+
     fn appendLogImpl(ptr: *anyopaque, session_id: []const u8, entry: LogEntry) anyerror!void {
         const s = cast(ptr);
         var arena = std.heap.ArenaAllocator.init(s.gpa);
@@ -241,6 +249,142 @@ fn sessionPath(a: Allocator, base: []const u8, id: []const u8) ![]u8 {
     const file = try std.fmt.allocPrint(a, "{s}.json", .{id});
     defer a.free(file);
     return try std.fs.path.join(a, &.{ base, "sessions", file });
+}
+
+const ProjectAggregate = struct {
+    id: []const u8,
+    running_or_paused: u32 = 0,
+    archived: u32 = 0,
+    touched_at_ms: i64 = 0,
+};
+
+fn deriveProjects(a: Allocator, base_dir: []const u8, sessions: []const Session) ![]Project {
+    _ = base_dir;
+    var aggs: std.ArrayList(ProjectAggregate) = .empty;
+    defer aggs.deinit(a);
+
+    for (sessions) |session| {
+        const idx = findProjectAggregate(aggs.items, session.project_id) orelse blk: {
+            try aggs.append(a, .{ .id = try a.dupe(u8, session.project_id) });
+            break :blk aggs.items.len - 1;
+        };
+        var agg = &aggs.items[idx];
+        switch (session.status) {
+            .running, .paused => agg.running_or_paused += 1,
+            .completed, .failed => agg.archived += 1,
+        }
+        agg.touched_at_ms = @max(agg.touched_at_ms, session.updated_at_ms);
+    }
+
+    var projects: std.ArrayList(Project) = .empty;
+    defer projects.deinit(a);
+
+    for (aggs.items) |agg| {
+        const display = try deriveProjectDisplay(a, agg.id);
+        try projects.append(a, .{
+            .id = try a.dupe(u8, agg.id),
+            .name = display.name,
+            .path = display.path,
+            .status = if (agg.running_or_paused > 0) .active else .archived,
+            .active_sessions = agg.running_or_paused,
+            .archived_sessions = agg.archived,
+            .touched_at_ms = agg.touched_at_ms,
+        });
+    }
+
+    std.mem.sort(Project, projects.items, {}, struct {
+        fn lt(_: void, x: Project, y: Project) bool {
+            return x.touched_at_ms > y.touched_at_ms;
+        }
+    }.lt);
+    return try projects.toOwnedSlice(a);
+}
+
+fn findProjectAggregate(items: []const ProjectAggregate, id: []const u8) ?usize {
+    for (items, 0..) |item, idx| {
+        if (std.mem.eql(u8, item.id, id)) return idx;
+    }
+    return null;
+}
+
+const ProjectDisplay = struct {
+    name: []const u8,
+    path: []const u8,
+};
+
+fn deriveProjectDisplay(a: Allocator, id: []const u8) !ProjectDisplay {
+    if (!looksLikePath(id)) {
+        return .{
+            .name = try a.dupe(u8, id),
+            .path = try a.dupe(u8, ""),
+        };
+    }
+
+    const trimmed = std.mem.trimRight(u8, id, "/");
+    const base = std.fs.path.basename(trimmed);
+    const name = if (base.len > 0) base else trimmed;
+    return .{
+        .name = try a.dupe(u8, name),
+        .path = try a.dupe(u8, id),
+    };
+}
+
+fn looksLikePath(id: []const u8) bool {
+    return std.mem.startsWith(u8, id, "~/") or
+        std.mem.startsWith(u8, id, "./") or
+        std.mem.startsWith(u8, id, "../") or
+        std.mem.startsWith(u8, id, "/") or
+        std.mem.indexOfScalar(u8, id, '/') != null;
+}
+
+const seeded_project_ids = [_][]const u8{ "sqlv", "dojo", "pencil", "atelier-cli" };
+const seeded_session_ids = [_][]const u8{ "s-01", "s-02", "s-03" };
+
+fn cleanupSeedSessions(gpa: Allocator, base_dir: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for (seeded_session_ids) |id| {
+        const path = try sessionPath(a, base_dir, id);
+        std.fs.cwd().deleteFile(path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+}
+
+fn cleanupSeedProjects(gpa: Allocator, base_dir: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try projectsPath(a, base_dir);
+    const projects = readJsonSlice(Project, a, path) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+
+    var filtered: std.ArrayList(Project) = .empty;
+    for (projects) |project| {
+        if (isSeedProject(project.id)) continue;
+        try filtered.append(a, project);
+    }
+
+    if (filtered.items.len == 0) {
+        std.fs.cwd().deleteFile(path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+        return;
+    }
+    try writeJson(gpa, a, path, filtered.items);
+}
+
+fn isSeedProject(id: []const u8) bool {
+    for (seeded_project_ids) |seed_id| {
+        if (std.mem.eql(u8, id, seed_id)) return true;
+    }
+    return false;
 }
 
 fn readJsonSlice(comptime T: type, a: Allocator, path: []const u8) ![]T {
@@ -404,20 +548,68 @@ test "json round-trip projects + sessions" {
 
     var jp = try JsonProvider.init(std.testing.allocator, tmp_base);
     defer jp.deinit();
-
-    try jp.ensureSeeded();
-
     const sp = jp.provider();
+    try sp.createSession(.{
+        .id = "t1",
+        .project_id = "~/workspace/atelier",
+        .title = "atelier — first",
+        .model = "opus-4.6",
+        .backend = "claude",
+        .branch = "main",
+        .status = .running,
+        .status_text = "building",
+        .progress = 0,
+        .started_at_ms = 10,
+        .updated_at_ms = 20,
+        .tokens = 0,
+        .log = &.{},
+    });
+    try sp.createSession(.{
+        .id = "t2",
+        .project_id = "~/workspace/atelier",
+        .title = "atelier — second",
+        .model = "sonnet-4.6",
+        .backend = "claude",
+        .branch = "main",
+        .status = .completed,
+        .status_text = "done",
+        .progress = 1,
+        .started_at_ms = 30,
+        .updated_at_ms = 40,
+        .tokens = 0,
+        .log = &.{},
+    });
+    try sp.createSession(.{
+        .id = "t3",
+        .project_id = "scratch",
+        .title = "scratch — work",
+        .model = "opus-4.6",
+        .backend = "claude",
+        .branch = "main",
+        .status = .running,
+        .status_text = "working",
+        .progress = 0,
+        .started_at_ms = 50,
+        .updated_at_ms = 60,
+        .tokens = 0,
+        .log = &.{},
+    });
+
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     const projects = try sp.listProjects(a);
     try std.testing.expect(projects.len >= 2);
+    try std.testing.expectEqualStrings("scratch", projects[0].id);
+    try std.testing.expectEqualStrings("atelier", projects[1].name);
+    try std.testing.expectEqualStrings("~/workspace/atelier", projects[1].path);
+    try std.testing.expectEqual(@as(u32, 1), projects[1].active_sessions);
+    try std.testing.expectEqual(@as(u32, 1), projects[1].archived_sessions);
 
-    const sessions = try sp.listSessions(a, "sqlv");
+    const sessions = try sp.listSessions(a, "~/workspace/atelier");
     try std.testing.expect(sessions.len == 2);
-    try std.testing.expect(std.mem.eql(u8, sessions[0].project_id, "sqlv"));
+    try std.testing.expect(std.mem.eql(u8, sessions[0].project_id, "~/workspace/atelier"));
 }
 
 test "append log persists" {
@@ -458,4 +650,56 @@ test "append log persists" {
     try std.testing.expectEqual(@as(usize, 1), s.log.len);
     try std.testing.expectEqual(@as(i64, 42), s.updated_at_ms);
     try std.testing.expect(std.mem.eql(u8, s.log[0].content, "hello"));
+}
+
+test "delete session removes persisted json" {
+    const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-delete" });
+    defer std.testing.allocator.free(tmp_base);
+    std.fs.cwd().deleteTree(tmp_base) catch {};
+
+    var jp = try JsonProvider.init(std.testing.allocator, tmp_base);
+    defer jp.deinit();
+    const sp = jp.provider();
+
+    try sp.createSession(.{
+        .id = "t-delete",
+        .project_id = "x",
+        .title = "t",
+        .model = "opus-4.6",
+        .backend = "mock",
+        .branch = "main",
+        .status = .running,
+        .status_text = "",
+        .progress = 0,
+        .started_at_ms = 0,
+        .updated_at_ms = 0,
+        .tokens = 0,
+        .log = &.{},
+    });
+
+    try sp.deleteSession("t-delete");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expect((try sp.getSession(arena.allocator(), "t-delete")) == null);
+}
+
+test "cleanup seed data removes known placeholder files" {
+    const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-cleanup" });
+    defer std.testing.allocator.free(tmp_base);
+    std.fs.cwd().deleteTree(tmp_base) catch {};
+
+    var jp = try JsonProvider.init(std.testing.allocator, tmp_base);
+    defer jp.deinit();
+    try writeSeed(&jp);
+    try jp.cleanupSeedData();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const projects = try jp.provider().listProjects(a);
+    try std.testing.expectEqual(@as(usize, 0), projects.len);
+    try std.testing.expect((try jp.provider().getSession(a, "s-01")) == null);
+    try std.testing.expect((try jp.provider().getSession(a, "s-02")) == null);
+    try std.testing.expect((try jp.provider().getSession(a, "s-03")) == null);
 }

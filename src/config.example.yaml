@@ -44,12 +44,19 @@ keymap:
     submit: "ctrl+enter"
     cancel: "esc"
   session:
-    toggle_inspector: "i"
+    enter_insert: "i"
+    search_sessions: "/"
+    create_sub_session: "a"
+    delete_session: "d"
+    next_session: ["j", "down"]
+    prev_session: ["k", "up"]
+    toggle_inspector: "I"
     focus_prompt: "p"
     focus_timeline: "t"
     focus_sidebar: "s"
-    scroll_down: ["j", "down", "ctrl+d"]
-    scroll_up: ["k", "up", "ctrl+u"]
+    scroll_down: "ctrl+d"
+    scroll_up: "ctrl+u"
+    open_item: "enter"
     pause_agent: "space"
     stop_agent: "ctrl+x"
     send_prompt: "ctrl+enter"
