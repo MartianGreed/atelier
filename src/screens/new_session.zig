@@ -75,11 +75,15 @@ pub const KeyResult = struct {
     outcome: SubmitOutcome = .none,
 };
 
-/// Route key events to the form. Returns `.submit` if the user pressed
-/// Ctrl+Enter (caller should create the session), `.cancel` if Esc.
+/// Route key events to the form. Returns `.submit` on Enter or Ctrl+Enter
+/// (caller should create the session), `.cancel` on Esc. Plain Enter is
+/// accepted as a submit key because most terminals (incl. macOS
+/// Terminal.app) don't deliver Ctrl+Enter as a distinct event — relying
+/// only on Ctrl+Enter would leave users unable to launch at all.
 pub fn handleKey(s: *State, key: vaxis.Key) !KeyResult {
-    // Global-form keys (take precedence over focused block)
+    // Global-form keys (take precedence over focused block).
     if (key.matches(vaxis.Key.escape, .{})) return .{ .outcome = .cancel };
+    if (key.matches(vaxis.Key.enter, .{})) return .{ .outcome = .submit };
     if (key.matches(vaxis.Key.enter, .{ .ctrl = true })) return .{ .outcome = .submit };
     if (key.matches(vaxis.Key.tab, .{})) {
         s.focused = switch (s.focused) {
@@ -157,23 +161,20 @@ pub fn buildSession(a: std.mem.Allocator, s: *State) !state.Session {
 
 // ─── render ───────────────────────────────────────────────────────────────
 
-pub fn render(root: vaxis.Window, cfg: *const config.Config, p: theme.Palette, s: *State) void {
+pub fn render(a: std.mem.Allocator, root: vaxis.Window, cfg: *const config.Config, p: theme.Palette, s: *State) !void {
     widgets.fillBg(root, p.bg);
 
     drawTopbar(root, p);
 
-    // Bottom action bar: 3 rows.
     const bar_h: u16 = 3;
     const bar_y: i17 = if (root.height > bar_h + 1) @intCast(root.height - bar_h - 1) else 0;
     const bar = root.child(.{ .y_off = bar_y, .height = bar_h });
     drawActionBar(bar, p);
 
-    // Footer.
     const foot_y: i17 = if (root.height > 0) @intCast(root.height - 1) else 0;
     const footer = root.child(.{ .y_off = foot_y, .height = 1 });
-    drawFooter(footer, p, cfg);
+    try drawFooter(a, footer, p, cfg);
 
-    // Body: topbar(2) + footer(1) + bottom action bar(3) + gap = ~7 rows.
     const top_off: u16 = 2;
     const bot_off: u16 = bar_h + 1;
     const body_h: u16 = if (root.height > top_off + bot_off) root.height - top_off - bot_off else 0;
@@ -215,22 +216,23 @@ fn drawActionBar(bar: vaxis.Window, p: theme.Palette) void {
     const buttons = [_]vaxis.Segment{
         .{ .text = "[Cancel esc]", .style = .{ .fg = p.muted, .bg = p.bg } },
         .{ .text = "  ", .style = .{ .bg = p.bg } },
-        .{ .text = " Launch ⌃↵ ", .style = .{ .fg = p.bg, .bg = p.text, .bold = true } },
+        .{ .text = " Launch ↵ ", .style = .{ .fg = p.bg, .bg = p.text, .bold = true } },
     };
     const w: u16 = @intCast("[Cancel esc]".len + 2 + " Launch ⌃↵ ".len);
     widgets.printRight(bar, 1, w + 4, &buttons);
 }
 
-fn drawFooter(foot: vaxis.Window, p: theme.Palette, cfg: *const config.Config) void {
+fn drawFooter(a: std.mem.Allocator, foot: vaxis.Window, p: theme.Palette, cfg: *const config.Config) !void {
     widgets.fillBg(foot, p.bg);
 
-    var buf: [256]u8 = undefined;
-    const submit = firstDisplay(cfg.new_session, "submit") orelse "ctrl+enter";
+    // Hardcode "enter" as the advertised submit key; the handler accepts
+    // both plain and Ctrl+Enter regardless of config.
+    const submit = "enter";
     const cancel = firstDisplay(cfg.new_session, "cancel") orelse "esc";
     const tab_next = firstDisplay(cfg.new_session, "next_block") orelse "tab";
-    const text = std.fmt.bufPrint(&buf, "{s} launch · {s} cancel · {s} next field", .{
+    const text = try std.fmt.allocPrint(a, "{s} launch · {s} cancel · {s} next field", .{
         submit, cancel, tab_next,
-    }) catch "";
+    });
     const segs = [_]vaxis.Segment{.{ .text = text, .style = .{ .fg = p.dim, .bg = p.bg } }};
     widgets.printLeft(foot, 0, 2, &segs);
 }

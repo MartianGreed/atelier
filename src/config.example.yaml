@@ -27,9 +27,15 @@ keymap:
     open_settings: "ctrl+,"
     help: "?"
   dashboard:
-    next_item: "j"
-    prev_item: "k"
+    next_item: ["j", "down"]
+    prev_item: ["k", "up"]
     open_item: "enter"
+    # Dashboard-local shortcuts. The dashboard has no text input so single
+    # keys are safe here; in other screens the modifier-prefixed bindings in
+    # `global` still work.
+    new_session: "n"
+    command_palette: "/"
+    open_settings: "s"
   new_session:
     next_block: "tab"
     prev_block: "shift+tab"
@@ -42,8 +48,8 @@ keymap:
     focus_prompt: "p"
     focus_timeline: "t"
     focus_sidebar: "s"
-    scroll_down: "j"
-    scroll_up: "k"
+    scroll_down: ["j", "down", "ctrl+d"]
+    scroll_up: ["k", "up", "ctrl+u"]
     pause_agent: "space"
     stop_agent: "ctrl+x"
     send_prompt: "ctrl+enter"

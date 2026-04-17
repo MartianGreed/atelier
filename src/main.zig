@@ -264,48 +264,102 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
     var ss = session_screen.State.init(allocator);
     defer ss.deinit();
 
-    // Agent backends. Mock is always available; claude is resolved at
-    // submit time based on the session's `backend` field.
+    // Dashboard navigation: index into the running-sessions list.
+    var dashboard_sel: u32 = 0;
+    // Help overlay: when set, any key dismisses.
+    var show_help: bool = false;
+    // Transient status banner for unimplemented actions ("coming soon"). Expires
+    // after `toast_ms` or on the next keypress.
+    var toast_text: []const u8 = "";
+    var toast_until_ms: i64 = 0;
+    const toast_ms: i64 = 2000;
+
     var mock_adapter = mock.Adapter.init(allocator);
     var claude_a = claude_adapter.Adapter.init(allocator, "claude", &.{});
 
     var reg = registry_mod.Registry.init(allocator);
     defer reg.deinit();
 
-    // Currently-open session id (owned by `allocator`, freed when replaced).
     var current_session_id: ?[]u8 = null;
     defer if (current_session_id) |id| allocator.free(id);
 
-    while (true) {
+    tui_loop: while (true) {
         const event = loop.nextEvent();
         switch (event) {
-            .key_press => |key| {
-                // Global bindings always win first.
-                if (cfg.lookup(.global, key)) |action| switch (action) {
-                    .quit => break,
-                    .new_session => {
-                        ns.reset();
-                        route = .new_session;
-                        continue;
-                    },
-                    else => {},
-                };
+            .key_press => |key| key_handled: {
+                // Expire any pending toast on the next keypress.
+                if (toast_text.len > 0) toast_text = "";
 
-                switch (route) {
-                    .dashboard => {
-                        if (cfg.lookup(.dashboard, key)) |action| switch (action) {
+                // Help overlay swallows the next keypress and closes.
+                if (show_help) {
+                    show_help = false;
+                    break :key_handled;
+                }
+
+                // Global bindings are safe to handle before screen-specific
+                // input. Scope-local bindings are dispatched by the active
+                // screen so text fields can decide whether typing wins.
+                if (!plainTextBelongsToSessionPrompt(route, &ss, key)) {
+                    if (cfg.lookup(.global, key)) |action| switch (action) {
+                        .quit => break :tui_loop,
+                        .new_session => {
+                            ns.reset();
+                            route = .new_session;
+                            break :key_handled;
+                        },
+                        .command_palette => {
+                            setToast(&toast_text, &toast_until_ms, toast_ms, "Command palette — coming soon");
+                            break :key_handled;
+                        },
+                        .open_settings => {
+                            setToast(&toast_text, &toast_until_ms, toast_ms, "Settings — coming soon");
+                            break :key_handled;
+                        },
+                        .help => {
+                            show_help = true;
+                            break :key_handled;
+                        },
+                        else => {},
+                    };
+                }
+
+                if (route == .dashboard) {
+                    if (cfg.lookup(.dashboard, key)) |action| {
+                        var consumed = true;
+                        switch (action) {
+                            .new_session => {
+                                ns.reset();
+                                route = .new_session;
+                            },
+                            .command_palette => setToast(&toast_text, &toast_until_ms, toast_ms, "Command palette — coming soon"),
+                            .open_settings => setToast(&toast_text, &toast_until_ms, toast_ms, "Settings — coming soon"),
+                            .help => show_help = true,
+                            .next_item => {
+                                const n = runningSessionCount(allocator, sp);
+                                if (n > 0) dashboard_sel = (dashboard_sel + 1) % n;
+                            },
+                            .prev_item => {
+                                const n = runningSessionCount(allocator, sp);
+                                if (n > 0) dashboard_sel = (dashboard_sel + n - 1) % n;
+                            },
                             .open_item => {
-                                // Open the first running session for now.
-                                if (try firstRunningSessionId(allocator, sp)) |id| {
+                                if (nthRunningSessionId(allocator, sp, dashboard_sel)) |id| {
                                     if (current_session_id) |old| allocator.free(old);
                                     current_session_id = id;
                                     ss.reset();
                                     route = .session;
                                 }
                             },
-                            else => {},
-                        };
-                    },
+                            else => consumed = false,
+                        }
+                        if (consumed) break :key_handled;
+                    }
+                }
+
+                // Fall through to the per-screen handler for anything left
+                // (text input, tab cycling, submit/cancel, scroll…).
+                switch (route) {
+                    .dashboard => {},
                     .new_session => {
                         const r = new_session.handleKey(&ns, key) catch continue;
                         switch (r.outcome) {
@@ -361,6 +415,11 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
             else => {},
         }
 
+        // Expire stale toast based on the wall clock in case no key arrived.
+        if (toast_text.len > 0 and std.time.milliTimestamp() > toast_until_ms) {
+            toast_text = "";
+        }
+
         var frame = std.heap.ArenaAllocator.init(allocator);
         defer frame.deinit();
         const fa = frame.allocator();
@@ -379,17 +438,22 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                 else
                     dashboard.initialsOf(fa, display) catch "?";
                 const data = dashboard.compute(fa, sp, display, initials) catch continue;
-                dashboard.render(fa, root, cfg, p, data) catch {};
+                // Clamp selection in case the number of running sessions
+                // shrank between frames (e.g. one completed).
+                const running_n = dashboard.countRunning(data.sessions);
+                if (running_n == 0) dashboard_sel = 0 else if (dashboard_sel >= running_n) dashboard_sel = running_n - 1;
+                dashboard.render(fa, root, cfg, p, data, dashboard_sel) catch {};
             },
             .new_session => {
-                new_session.render(root, cfg, p, &ns);
+                new_session.render(fa, root, cfg, p, &ns) catch {};
             },
             .session => {
                 if (current_session_id) |id| {
                     const maybe = sp.getSession(fa, id) catch null;
                     if (maybe) |sess| {
                         const projects = sp.listProjects(fa) catch &.{};
-                        session_screen.render(root, cfg, p, &ss, sess, projects);
+                        const sessions = sp.listSessions(fa, null) catch &.{};
+                        session_screen.render(fa, root, cfg, p, &ss, sess, projects, sessions) catch {};
                     } else {
                         route = .dashboard;
                     }
@@ -399,8 +463,167 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
             },
         }
 
+        if (toast_text.len > 0) drawToast(root, p, toast_text);
+        if (show_help) drawHelpOverlay(fa, root, cfg, p, scopeFor(route)) catch {};
+
         try vx.render(tty.writer());
     }
+}
+
+fn scopeFor(route: Route) config.Scope {
+    return switch (route) {
+        .dashboard => .dashboard,
+        .new_session => .new_session,
+        .session => .session,
+    };
+}
+
+fn setToast(dest: *[]const u8, until_ms: *i64, duration_ms: i64, msg: []const u8) void {
+    dest.* = msg;
+    until_ms.* = std.time.milliTimestamp() + duration_ms;
+}
+
+fn plainTextBelongsToSessionPrompt(route: Route, ss: *const session_screen.State, key: vaxis.Key) bool {
+    if (route != .session or ss.focus != .prompt) return false;
+    if (key.text == null) return false;
+    return !key.mods.ctrl and !key.mods.alt and !key.mods.super and !key.mods.meta and !key.mods.hyper;
+}
+
+fn drawToast(root: vaxis.Window, p: theme.Palette, text: []const u8) void {
+    if (root.height < 2) return;
+    const y: i17 = @intCast(root.height - 2);
+    const bar = root.child(.{ .y_off = y, .height = 1 });
+    bar.fill(.{ .style = .{ .bg = p.bg } });
+    const segs = [_]vaxis.Segment{
+        .{ .text = "› ", .style = .{ .fg = p.accent_purple, .bg = p.bg, .bold = true } },
+        .{ .text = text, .style = .{ .fg = p.text, .bg = p.bg } },
+    };
+    _ = bar.print(&segs, .{ .col_offset = 2, .row_offset = 0, .wrap = .none });
+}
+
+fn drawHelpOverlay(
+    a: std.mem.Allocator,
+    root: vaxis.Window,
+    cfg: *const config.Config,
+    p: theme.Palette,
+    scope: config.Scope,
+) !void {
+    // Dim the whole screen behind the modal.
+    var y: u16 = 0;
+    while (y < root.height) : (y += 1) {
+        var x: u16 = 0;
+        while (x < root.width) : (x += 1) {
+            root.writeCell(x, y, .{
+                .char = .{ .grapheme = " ", .width = 1 },
+                .style = .{ .bg = p.bg },
+            });
+        }
+    }
+
+    const w: u16 = @min(@as(u16, 72), root.width -| 4);
+    const desired_h: u16 = 22;
+    const h: u16 = @min(desired_h, root.height -| 2);
+    if (w < 20 or h < 6) return;
+    const x: i17 = @intCast((root.width - w) / 2);
+    const y0: i17 = @intCast((root.height - h) / 2);
+    const modal = root.child(.{ .x_off = x, .y_off = y0, .width = w, .height = h });
+    modal.fill(.{ .style = .{ .bg = p.surface } });
+    drawModalBorder(modal, p);
+
+    const title = [_]vaxis.Segment{
+        .{ .text = "Keymap", .style = .{ .fg = p.text, .bg = p.surface, .bold = true } },
+    };
+    _ = modal.print(&title, .{ .col_offset = 2, .row_offset = 1, .wrap = .none });
+
+    const scope_name: []const u8 = switch (scope) {
+        .global => "global",
+        .dashboard => "dashboard",
+        .new_session => "new session",
+        .session => "session",
+    };
+    const subtitle_text = try std.fmt.allocPrint(a, "scope: {s}", .{scope_name});
+    const subtitle = [_]vaxis.Segment{
+        .{ .text = subtitle_text, .style = .{ .fg = p.dim, .bg = p.surface } },
+    };
+    _ = modal.print(&subtitle, .{ .col_offset = 2, .row_offset = 2, .wrap = .none });
+
+    var row: u16 = 4;
+    row = try renderBindings(a, modal, row, p, "Global", cfg.global);
+    if (row + 1 < modal.height) row += 1;
+    if (scope != .global) {
+        const header = switch (scope) {
+            .dashboard => "Dashboard",
+            .new_session => "New session",
+            .session => "Session",
+            .global => unreachable,
+        };
+        const bindings: []const config.Binding = switch (scope) {
+            .dashboard => cfg.dashboard,
+            .new_session => cfg.new_session,
+            .session => cfg.session,
+            .global => unreachable,
+        };
+        row = try renderBindings(a, modal, row, p, header, bindings);
+    }
+
+    if (modal.height >= 2) {
+        const footer = [_]vaxis.Segment{
+            .{ .text = "press any key to dismiss", .style = .{ .fg = p.label, .bg = p.surface } },
+        };
+        _ = modal.print(&footer, .{
+            .col_offset = 2,
+            .row_offset = modal.height -| 2,
+            .wrap = .none,
+        });
+    }
+}
+
+fn drawModalBorder(modal: vaxis.Window, p: theme.Palette) void {
+    if (modal.width < 2 or modal.height < 2) return;
+    const W = modal.width;
+    const H = modal.height;
+    const style: vaxis.Cell.Style = .{ .fg = p.border, .bg = p.surface };
+    modal.writeCell(0, 0, .{ .char = .{ .grapheme = "╭", .width = 1 }, .style = style });
+    modal.writeCell(W - 1, 0, .{ .char = .{ .grapheme = "╮", .width = 1 }, .style = style });
+    modal.writeCell(0, H - 1, .{ .char = .{ .grapheme = "╰", .width = 1 }, .style = style });
+    modal.writeCell(W - 1, H - 1, .{ .char = .{ .grapheme = "╯", .width = 1 }, .style = style });
+    var i: u16 = 1;
+    while (i + 1 < W) : (i += 1) {
+        modal.writeCell(i, 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = style });
+        modal.writeCell(i, H - 1, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = style });
+    }
+    i = 1;
+    while (i + 1 < H) : (i += 1) {
+        modal.writeCell(0, i, .{ .char = .{ .grapheme = "│", .width = 1 }, .style = style });
+        modal.writeCell(W - 1, i, .{ .char = .{ .grapheme = "│", .width = 1 }, .style = style });
+    }
+}
+
+fn renderBindings(
+    a: std.mem.Allocator,
+    modal: vaxis.Window,
+    start_row: u16,
+    p: theme.Palette,
+    header: []const u8,
+    bindings: []const config.Binding,
+) !u16 {
+    var row = start_row;
+    if (row >= modal.height -| 2) return row;
+    const h = [_]vaxis.Segment{
+        .{ .text = header, .style = .{ .fg = p.muted, .bg = p.surface, .bold = true } },
+    };
+    _ = modal.print(&h, .{ .col_offset = 2, .row_offset = row, .wrap = .none });
+    row += 1;
+    for (bindings) |b| {
+        if (row >= modal.height -| 2) break;
+        const line = try std.fmt.allocPrint(a, "  {s:<12}  {s}", .{ b.display, @tagName(b.action) });
+        const segs = [_]vaxis.Segment{
+            .{ .text = line, .style = .{ .fg = p.text, .bg = p.surface } },
+        };
+        _ = modal.print(&segs, .{ .col_offset = 2, .row_offset = row, .wrap = .none });
+        row += 1;
+    }
+    return row;
 }
 
 /// Resolve the appropriate backend for the current session. Reads the
@@ -429,14 +652,28 @@ fn pickBackend(
     return mock_a.backend();
 }
 
-fn firstRunningSessionId(allocator: std.mem.Allocator, sp: state.StateProvider) !?[]u8 {
-    var arena = std.heap.ArenaAllocator.init(allocator);
+fn runningSessionCount(gpa: std.mem.Allocator, sp: state.StateProvider) u32 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const sessions = try sp.listSessions(arena.allocator(), null);
+    const sessions = sp.listSessions(arena.allocator(), null) catch return 0;
+    var n: u32 = 0;
+    for (sessions) |s| if (s.status == .running) {
+        n += 1;
+    };
+    return n;
+}
+
+/// Return the id of the nth running session (0-indexed), owned by `gpa`.
+fn nthRunningSessionId(gpa: std.mem.Allocator, sp: state.StateProvider, idx: u32) ?[]u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const sessions = sp.listSessions(arena.allocator(), null) catch return null;
+    var seen: u32 = 0;
     for (sessions) |s| {
-        if (s.status == .running) return try allocator.dupe(u8, s.id);
+        if (s.status != .running) continue;
+        if (seen == idx) return gpa.dupe(u8, s.id) catch null;
+        seen += 1;
     }
-    if (sessions.len > 0) return try allocator.dupe(u8, sessions[0].id);
     return null;
 }
 
@@ -446,4 +683,17 @@ fn capitalizeOwned(a: std.mem.Allocator, name: []const u8) ![]const u8 {
     buf[0] = std.ascii.toUpper(name[0]);
     @memcpy(buf[1..], name[1..]);
     return buf;
+}
+
+test "session prompt keeps plain text ahead of global shortcuts" {
+    var ss = session_screen.State.init(std.testing.allocator);
+    defer ss.deinit();
+
+    try std.testing.expect(plainTextBelongsToSessionPrompt(.session, &ss, .{ .codepoint = 'q', .text = "q" }));
+    try std.testing.expect(plainTextBelongsToSessionPrompt(.session, &ss, .{ .codepoint = '?', .text = "?" }));
+    try std.testing.expect(!plainTextBelongsToSessionPrompt(.dashboard, &ss, .{ .codepoint = 'q', .text = "q" }));
+    try std.testing.expect(!plainTextBelongsToSessionPrompt(.session, &ss, .{ .codepoint = 'n', .text = "n", .mods = .{ .ctrl = true } }));
+
+    ss.focus = .timeline;
+    try std.testing.expect(!plainTextBelongsToSessionPrompt(.session, &ss, .{ .codepoint = 'q', .text = "q" }));
 }

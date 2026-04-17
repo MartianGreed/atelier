@@ -81,12 +81,14 @@ pub const Config = struct {
     }
 
     /// Returns the first Action bound to this key in `scope`, falling back to
-    /// `global`. Returns null if no binding matches.
+    /// `global`, then built-in dashboard essentials. Returns null if no
+    /// binding matches.
     pub fn lookup(self: *const Config, scope: Scope, key: vaxis.Key) ?Action {
         if (matchIn(scopeBindings(self, scope), key)) |a| return a;
         if (scope != .global) {
             if (matchIn(self.global, key)) |a| return a;
         }
+        if (matchIn(fallbackBindings(scope), key)) |a| return a;
         return null;
     }
 
@@ -106,6 +108,35 @@ pub const Config = struct {
         return null;
     }
 };
+
+const dashboard_fallback_bindings = [_]Binding{
+    .{ .codepoint = 'j', .mods = .{}, .action = .next_item, .display = "j" },
+    .{ .codepoint = vaxis.Key.down, .mods = .{}, .action = .next_item, .display = "down" },
+    .{ .codepoint = 'k', .mods = .{}, .action = .prev_item, .display = "k" },
+    .{ .codepoint = vaxis.Key.up, .mods = .{}, .action = .prev_item, .display = "up" },
+    .{ .codepoint = vaxis.Key.enter, .mods = .{}, .action = .open_item, .display = "enter" },
+    .{ .codepoint = 'n', .mods = .{}, .action = .new_session, .display = "n" },
+    .{ .codepoint = '/', .mods = .{}, .action = .command_palette, .display = "/" },
+    .{ .codepoint = 's', .mods = .{}, .action = .open_settings, .display = "s" },
+    .{ .codepoint = '?', .mods = .{}, .action = .help, .display = "?" },
+};
+
+const session_fallback_bindings = [_]Binding{
+    .{ .codepoint = 'j', .mods = .{}, .action = .scroll_down, .display = "j" },
+    .{ .codepoint = vaxis.Key.down, .mods = .{}, .action = .scroll_down, .display = "down" },
+    .{ .codepoint = 'd', .mods = .{ .ctrl = true }, .action = .scroll_down, .display = "ctrl+d" },
+    .{ .codepoint = 'k', .mods = .{}, .action = .scroll_up, .display = "k" },
+    .{ .codepoint = vaxis.Key.up, .mods = .{}, .action = .scroll_up, .display = "up" },
+    .{ .codepoint = 'u', .mods = .{ .ctrl = true }, .action = .scroll_up, .display = "ctrl+u" },
+};
+
+fn fallbackBindings(scope: Scope) []const Binding {
+    return switch (scope) {
+        .dashboard => &dashboard_fallback_bindings,
+        .session => &session_fallback_bindings,
+        else => &.{},
+    };
+}
 
 pub const LoadError = error{
     ParseFailure,
@@ -381,6 +412,10 @@ test "parses multi-binding list" {
 }
 
 test "rejects duplicate binding in scope" {
+    const prev_log_level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = prev_log_level;
+
     const src =
         \\keymap:
         \\  global:
@@ -409,4 +444,96 @@ test "lookup prefers scope over global" {
 
     const k_q: vaxis.Key = .{ .codepoint = '?', .text = "?" };
     try std.testing.expectEqual(@as(?Action, .help), cfg.lookup(.dashboard, k_q));
+}
+
+test "dashboard supports vi and arrow navigation bindings" {
+    const src =
+        \\keymap:
+        \\  dashboard:
+        \\    next_item: ["j", "down"]
+        \\    prev_item: ["k", "up"]
+        \\
+    ;
+    var cfg = try parse(std.testing.allocator, src);
+    defer cfg.deinit();
+
+    try std.testing.expectEqual(@as(usize, 4), cfg.dashboard.len);
+
+    const k_j: vaxis.Key = .{ .codepoint = 'j', .text = "j" };
+    const k_down: vaxis.Key = .{ .codepoint = vaxis.Key.down };
+    const k_k: vaxis.Key = .{ .codepoint = 'k', .text = "k" };
+    const k_up: vaxis.Key = .{ .codepoint = vaxis.Key.up };
+
+    try std.testing.expectEqual(@as(?Action, .next_item), cfg.lookup(.dashboard, k_j));
+    try std.testing.expectEqual(@as(?Action, .next_item), cfg.lookup(.dashboard, k_down));
+    try std.testing.expectEqual(@as(?Action, .prev_item), cfg.lookup(.dashboard, k_k));
+    try std.testing.expectEqual(@as(?Action, .prev_item), cfg.lookup(.dashboard, k_up));
+}
+
+test "dashboard falls back to built-in essentials when omitted" {
+    const src =
+        \\keymap:
+        \\  global:
+        \\    quit: "q"
+        \\
+    ;
+    var cfg = try parse(std.testing.allocator, src);
+    defer cfg.deinit();
+
+    const k_j: vaxis.Key = .{ .codepoint = 'j', .text = "j" };
+    const k_down: vaxis.Key = .{ .codepoint = vaxis.Key.down };
+    const k_k: vaxis.Key = .{ .codepoint = 'k', .text = "k" };
+    const k_up: vaxis.Key = .{ .codepoint = vaxis.Key.up };
+    const k_enter: vaxis.Key = .{ .codepoint = vaxis.Key.enter };
+    const k_n: vaxis.Key = .{ .codepoint = 'n', .text = "n" };
+    const k_slash: vaxis.Key = .{ .codepoint = '/', .text = "/" };
+    const k_question: vaxis.Key = .{ .codepoint = '?', .text = "?" };
+
+    try std.testing.expectEqual(@as(?Action, .next_item), cfg.lookup(.dashboard, k_j));
+    try std.testing.expectEqual(@as(?Action, .next_item), cfg.lookup(.dashboard, k_down));
+    try std.testing.expectEqual(@as(?Action, .prev_item), cfg.lookup(.dashboard, k_k));
+    try std.testing.expectEqual(@as(?Action, .prev_item), cfg.lookup(.dashboard, k_up));
+    try std.testing.expectEqual(@as(?Action, .open_item), cfg.lookup(.dashboard, k_enter));
+    try std.testing.expectEqual(@as(?Action, .new_session), cfg.lookup(.dashboard, k_n));
+    try std.testing.expectEqual(@as(?Action, .command_palette), cfg.lookup(.dashboard, k_slash));
+    try std.testing.expectEqual(@as(?Action, .help), cfg.lookup(.dashboard, k_question));
+}
+
+test "session falls back to vi and arrow scrolling bindings" {
+    const src =
+        \\keymap:
+        \\  global:
+        \\    quit: "q"
+        \\
+    ;
+    var cfg = try parse(std.testing.allocator, src);
+    defer cfg.deinit();
+
+    const k_j: vaxis.Key = .{ .codepoint = 'j', .text = "j" };
+    const k_down: vaxis.Key = .{ .codepoint = vaxis.Key.down };
+    const k_ctrl_d: vaxis.Key = .{ .codepoint = 'd', .mods = .{ .ctrl = true } };
+    const k_k: vaxis.Key = .{ .codepoint = 'k', .text = "k" };
+    const k_up: vaxis.Key = .{ .codepoint = vaxis.Key.up };
+    const k_ctrl_u: vaxis.Key = .{ .codepoint = 'u', .mods = .{ .ctrl = true } };
+
+    try std.testing.expectEqual(@as(?Action, .scroll_down), cfg.lookup(.session, k_j));
+    try std.testing.expectEqual(@as(?Action, .scroll_down), cfg.lookup(.session, k_down));
+    try std.testing.expectEqual(@as(?Action, .scroll_down), cfg.lookup(.session, k_ctrl_d));
+    try std.testing.expectEqual(@as(?Action, .scroll_up), cfg.lookup(.session, k_k));
+    try std.testing.expectEqual(@as(?Action, .scroll_up), cfg.lookup(.session, k_up));
+    try std.testing.expectEqual(@as(?Action, .scroll_up), cfg.lookup(.session, k_ctrl_u));
+}
+
+test "dashboard user bindings override built-in essentials" {
+    const src =
+        \\keymap:
+        \\  dashboard:
+        \\    open_item: "n"
+        \\
+    ;
+    var cfg = try parse(std.testing.allocator, src);
+    defer cfg.deinit();
+
+    const k_n: vaxis.Key = .{ .codepoint = 'n', .text = "n" };
+    try std.testing.expectEqual(@as(?Action, .open_item), cfg.lookup(.dashboard, k_n));
 }
