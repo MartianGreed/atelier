@@ -307,12 +307,14 @@ pub fn render(
     session: state.Session,
     projects: []const state.Project,
     sessions: []const state.Session,
+    busy: bool,
+    tick_phase: u32,
 ) !void {
     widgets.fillBg(root, p.bg);
 
     const layout = computeSessionLayout(root.width, root.height, s.inspector_open);
 
-    try drawTopbar(a, root.child(.{ .height = layout.top_h }), p, session);
+    try drawTopbar(a, root.child(.{ .height = layout.top_h }), p, session, busy, tick_phase);
 
     const footer = root.child(.{
         .y_off = @intCast(layout.footer_y),
@@ -383,7 +385,7 @@ fn computeSessionLayout(width: u16, height: u16, inspector_open: bool) SessionLa
     };
 }
 
-fn drawTopbar(_: std.mem.Allocator, bar: vaxis.Window, p: theme.Palette, session: state.Session) !void {
+fn drawTopbar(_: std.mem.Allocator, bar: vaxis.Window, p: theme.Palette, session: state.Session, busy: bool, tick_phase: u32) !void {
     if (bar.height == 0) return;
     widgets.fillBg(bar, p.surface);
 
@@ -397,14 +399,24 @@ fn drawTopbar(_: std.mem.Allocator, bar: vaxis.Window, p: theme.Palette, session
     const row: u16 = if (bar.height > 1) 1 else 0;
     widgets.printLeft(bar, row, 2, &left);
 
+    const status_label = if (busy)
+        switch (tick_phase % 4) {
+            0 => "working",
+            1 => "working.",
+            2 => "working..",
+            else => "working...",
+        }
+    else
+        "running";
     const right = [_]vaxis.Segment{
         .{ .text = " ", .style = .{ .fg = p.text, .bg = p.surface_select } },
         widgets.dotSegment(p.live, p.surface_select),
-        .{ .text = "running ", .style = .{ .fg = p.text, .bg = p.surface_select } },
+        .{ .text = status_label, .style = .{ .fg = p.text, .bg = p.surface_select } },
+        .{ .text = " ", .style = .{ .bg = p.surface_select } },
         .{ .text = "  ", .style = .{ .bg = p.surface } },
         .{ .text = session.model, .style = .{ .fg = p.muted, .bg = p.surface } },
     };
-    const right_w: u16 = @intCast(1 + 2 + "running ".len + 2 + session.model.len);
+    const right_w: u16 = @intCast(1 + 2 + status_label.len + 1 + 2 + session.model.len);
     widgets.printRight(bar, 0, right_w + 2, &right);
 
     widgets.hline(bar, bar.height - 1, p.border, p.surface);
@@ -1034,6 +1046,21 @@ fn timelineEntries(a: std.mem.Allocator, log: []const state.LogEntry) ![]state.L
 fn clampTimelineScrollRows(scroll: *u16, total_h: u16, viewport_h: u16) void {
     const max_scroll = total_h -| viewport_h;
     if (scroll.* > max_scroll) scroll.* = max_scroll;
+}
+
+pub fn sessionBusy(log: []const state.LogEntry) bool {
+    var last_user: ?usize = null;
+    var last_complete: ?usize = null;
+    for (log, 0..) |entry, idx| {
+        switch (entry.kind) {
+            .user => last_user = idx,
+            .complete => last_complete = idx,
+            else => {},
+        }
+    }
+    const user_idx = last_user orelse return false;
+    const complete_idx = last_complete orelse return true;
+    return user_idx > complete_idx;
 }
 
 fn isHiddenTimelineEntry(entry: state.LogEntry) bool {
@@ -2484,6 +2511,25 @@ test "session sidebar search filters session rows fuzzily" {
 
     const opened = try activateSidebarSelection(a, &s, &projects, &sessions, sessions[0]);
     try std.testing.expectEqualStrings("s2", opened.?);
+}
+
+test "sessionBusy tracks in-flight turns from raw log" {
+    const idle = [_]state.LogEntry{
+        .{ .timestamp_ms = 1, .kind = .user, .content = "first", .meta = "" },
+        .{ .timestamp_ms = 2, .kind = .complete, .content = "Turn complete.", .meta = "" },
+    };
+    try std.testing.expect(!sessionBusy(&idle));
+
+    const running = [_]state.LogEntry{
+        .{ .timestamp_ms = 1, .kind = .user, .content = "first", .meta = "" },
+        .{ .timestamp_ms = 2, .kind = .complete, .content = "Turn complete.", .meta = "" },
+        .{ .timestamp_ms = 3, .kind = .user, .content = "next prompt", .meta = "" },
+        .{ .timestamp_ms = 4, .kind = .agent, .content = "working", .meta = "" },
+    };
+    try std.testing.expect(sessionBusy(&running));
+
+    const no_log = [_]state.LogEntry{};
+    try std.testing.expect(!sessionBusy(&no_log));
 }
 
 test "sidebarSessionPreview uses first user message and flattens whitespace" {

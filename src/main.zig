@@ -27,6 +27,8 @@ const Event = union(enum) {
     winsize: vaxis.Winsize,
     focus_in,
     focus_out,
+    tick,
+    start_pending_turn,
 };
 
 const Route = enum { dashboard, new_session, session };
@@ -282,6 +284,21 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
 
     var current_session_id: ?[]u8 = null;
     defer if (current_session_id) |id| allocator.free(id);
+    var pending_turn: ?PendingTurn = null;
+    defer clearPendingTurn(allocator, &pending_turn);
+    var tick_phase: u32 = 0;
+
+    var tick_stop: std.atomic.Value(bool) = .init(false);
+    var tick_ctx = TickThreadCtx{
+        .loop = &loop,
+        .stop = &tick_stop,
+        .interval_ns = 150 * std.time.ns_per_ms,
+    };
+    const tick_thread = try std.Thread.spawn(.{}, tickThreadMain, .{&tick_ctx});
+    defer {
+        tick_stop.store(true, .release);
+        tick_thread.join();
+    }
 
     tui_loop: while (true) {
         const event = loop.nextEvent();
@@ -372,19 +389,19 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                                     route = .dashboard;
                                     continue;
                                 };
-                                const launched_id = launchNewSession(
+                                const launch = prepareNewSessionLaunch(
                                     allocator,
                                     sp,
-                                    &reg,
-                                    &mock_adapter,
-                                    &claude_a,
                                     submission,
                                 ) catch {
                                     route = .dashboard;
                                     continue;
                                 };
                                 if (current_session_id) |old| allocator.free(old);
-                                current_session_id = launched_id;
+                                current_session_id = launch.launched_id;
+                                clearPendingTurn(allocator, &pending_turn);
+                                pending_turn = launch.pending_turn;
+                                if (pending_turn != null) loop.postEvent(.start_pending_turn);
                                 ss.reset();
                                 route = .session;
                             },
@@ -495,6 +512,23 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                     },
                 }
             },
+            .tick => tick_phase +%= 1,
+            .start_pending_turn => {
+                if (pending_turn) |turn| {
+                    defer clearOwnedPendingTurn(allocator, turn);
+                    pending_turn = null;
+                    startPendingTurn(
+                        allocator,
+                        sp,
+                        &reg,
+                        &mock_adapter,
+                        &claude_a,
+                        turn,
+                    ) catch |e| {
+                        std.log.warn("agent run failed: {s}", .{@errorName(e)});
+                    };
+                }
+            },
             .winsize => |ws| try vx.resize(allocator, tty.writer(), ws),
             else => {},
         }
@@ -537,7 +571,11 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                     if (maybe) |sess| {
                         const projects = sp.listProjects(fa) catch &.{};
                         const sessions = sp.listSessions(fa, null) catch &.{};
-                        session_screen.render(fa, root, cfg, p, &ss, sess, projects, sessions) catch {};
+                        const busy = if (pending_turn) |turn|
+                            std.mem.eql(u8, turn.session_id, sess.id) or session_screen.sessionBusy(sess.log)
+                        else
+                            session_screen.sessionBusy(sess.log);
+                        session_screen.render(fa, root, cfg, p, &ss, sess, projects, sessions, busy, tick_phase) catch {};
                     } else {
                         route = .dashboard;
                     }
@@ -751,20 +789,67 @@ fn pickBackend(
     return mock_a.backend();
 }
 
-fn launchNewSession(
+const PendingTurn = struct {
+    session_id: []u8,
+    prompt: []u8,
+};
+
+const PreparedSessionLaunch = struct {
+    launched_id: []u8,
+    pending_turn: ?PendingTurn,
+};
+
+const TickThreadCtx = struct {
+    loop: *vaxis.Loop(Event),
+    stop: *std.atomic.Value(bool),
+    interval_ns: u64,
+};
+
+fn tickThreadMain(ctx: *TickThreadCtx) void {
+    while (!ctx.stop.load(.acquire)) {
+        std.Thread.sleep(ctx.interval_ns);
+        if (ctx.stop.load(.acquire)) break;
+        _ = ctx.loop.tryPostEvent(.tick);
+    }
+}
+
+fn clearOwnedPendingTurn(a: std.mem.Allocator, turn: PendingTurn) void {
+    a.free(turn.session_id);
+    a.free(turn.prompt);
+}
+
+fn clearPendingTurn(a: std.mem.Allocator, pending: *?PendingTurn) void {
+    if (pending.*) |turn| {
+        clearOwnedPendingTurn(a, turn);
+        pending.* = null;
+    }
+}
+
+fn prepareNewSessionLaunch(
+    gpa: std.mem.Allocator,
+    sp: state.StateProvider,
+    submission: new_session.BuildSubmission,
+) !PreparedSessionLaunch {
+    try sp.createSession(submission.session);
+    return .{
+        .launched_id = try gpa.dupe(u8, submission.session.id),
+        .pending_turn = if (submission.initial_task.len > 0) .{
+            .session_id = try gpa.dupe(u8, submission.session.id),
+            .prompt = try gpa.dupe(u8, submission.initial_task),
+        } else null,
+    };
+}
+
+fn startPendingTurn(
     gpa: std.mem.Allocator,
     sp: state.StateProvider,
     reg: *registry_mod.Registry,
     mock_a: *mock.Adapter,
     claude_a: *claude_adapter.Adapter,
-    submission: new_session.BuildSubmission,
-) ![]u8 {
-    try sp.createSession(submission.session);
-    if (submission.initial_task.len > 0) {
-        const backend = pickBackend(reg, mock_a, claude_a, sp, gpa, submission.session.id);
-        try backend.runTurn(sp, submission.session.id, submission.initial_task);
-    }
-    return try gpa.dupe(u8, submission.session.id);
+    turn: PendingTurn,
+) !void {
+    const backend = pickBackend(reg, mock_a, claude_a, sp, gpa, turn.session_id);
+    try backend.runTurn(sp, turn.session_id, turn.prompt);
 }
 
 fn runningSessionCount(gpa: std.mem.Allocator, sp: state.StateProvider) u32 {
@@ -839,7 +924,7 @@ test "new session text fields keep typing keys ahead of global shortcuts" {
     try std.testing.expect(!screenOwnsKeyBeforeGlobal(.new_session, &ns, &ss, .{ .codepoint = 'q', .text = "q" }));
 }
 
-test "launchNewSession sends initial task through backend once" {
+test "prepareNewSessionLaunch defers initial task dispatch" {
     const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-launch-new-session" });
     defer std.testing.allocator.free(tmp_base);
     std.fs.cwd().deleteTree(tmp_base) catch {};
@@ -847,11 +932,6 @@ test "launchNewSession sends initial task through backend once" {
     var jp = try state.JsonProvider.init(std.testing.allocator, tmp_base);
     defer jp.deinit();
     const sp = jp.provider();
-
-    var reg = registry_mod.Registry.init(std.testing.allocator);
-    defer reg.deinit();
-    var mock_adapter = mock.Adapter.init(std.testing.allocator);
-    var claude_a = claude_adapter.Adapter.init(std.testing.allocator, "definitely-not-a-real-claude-bin", &.{});
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -875,8 +955,53 @@ test "launchNewSession sends initial task through backend once" {
         .initial_task = "explain the project layout",
     };
 
-    const launched_id = try launchNewSession(a, sp, &reg, &mock_adapter, &claude_a, submission);
-    try std.testing.expectEqualStrings("s-new-1", launched_id);
+    const launch = try prepareNewSessionLaunch(a, sp, submission);
+    try std.testing.expectEqualStrings("s-new-1", launch.launched_id);
+    try std.testing.expect(launch.pending_turn != null);
+
+    var read_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer read_arena.deinit();
+    const session = (try sp.getSession(read_arena.allocator(), "s-new-1")) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), session.log.len);
+}
+
+test "startPendingTurn sends initial task through backend once" {
+    const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-start-pending-turn" });
+    defer std.testing.allocator.free(tmp_base);
+    std.fs.cwd().deleteTree(tmp_base) catch {};
+
+    var jp = try state.JsonProvider.init(std.testing.allocator, tmp_base);
+    defer jp.deinit();
+    const sp = jp.provider();
+
+    try sp.createSession(.{
+        .id = "s-new-1",
+        .project_id = "dojo",
+        .title = "dojo — new session",
+        .model = "opus-4.6",
+        .backend = "mock",
+        .branch = "main",
+        .status = .running,
+        .status_text = "starting up…",
+        .progress = 0,
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+        .tokens = 0,
+        .log = &.{},
+    });
+
+    var reg = registry_mod.Registry.init(std.testing.allocator);
+    defer reg.deinit();
+    var mock_adapter = mock.Adapter.init(std.testing.allocator);
+    var claude_a = claude_adapter.Adapter.init(std.testing.allocator, "definitely-not-a-real-claude-bin", &.{});
+
+    const turn: PendingTurn = .{
+        .session_id = try std.testing.allocator.dupe(u8, "s-new-1"),
+        .prompt = try std.testing.allocator.dupe(u8, "explain the project layout"),
+    };
+    defer clearOwnedPendingTurn(std.testing.allocator, turn);
+
+    try startPendingTurn(std.testing.allocator, sp, &reg, &mock_adapter, &claude_a, turn);
 
     var read_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer read_arena.deinit();
@@ -893,7 +1018,7 @@ test "launchNewSession sends initial task through backend once" {
     try std.testing.expectEqual(@as(usize, 1), user_count);
 }
 
-test "launchNewSession with blank initial task only creates session" {
+test "prepareNewSessionLaunch with blank initial task only creates session" {
     const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-launch-new-session-blank" });
     defer std.testing.allocator.free(tmp_base);
     std.fs.cwd().deleteTree(tmp_base) catch {};
@@ -901,11 +1026,6 @@ test "launchNewSession with blank initial task only creates session" {
     var jp = try state.JsonProvider.init(std.testing.allocator, tmp_base);
     defer jp.deinit();
     const sp = jp.provider();
-
-    var reg = registry_mod.Registry.init(std.testing.allocator);
-    defer reg.deinit();
-    var mock_adapter = mock.Adapter.init(std.testing.allocator);
-    var claude_a = claude_adapter.Adapter.init(std.testing.allocator, "definitely-not-a-real-claude-bin", &.{});
 
     const submission: new_session.BuildSubmission = .{
         .session = .{
@@ -926,9 +1046,10 @@ test "launchNewSession with blank initial task only creates session" {
         .initial_task = "",
     };
 
-    const launched_id = try launchNewSession(std.testing.allocator, sp, &reg, &mock_adapter, &claude_a, submission);
-    defer std.testing.allocator.free(launched_id);
-    try std.testing.expectEqualStrings("s-new-blank", launched_id);
+    const launch = try prepareNewSessionLaunch(std.testing.allocator, sp, submission);
+    defer std.testing.allocator.free(launch.launched_id);
+    try std.testing.expectEqualStrings("s-new-blank", launch.launched_id);
+    try std.testing.expect(launch.pending_turn == null);
 
     var read_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer read_arena.deinit();
