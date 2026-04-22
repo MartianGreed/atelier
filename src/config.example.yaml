@@ -16,6 +16,23 @@ terminal:
   min_rows: 40
   fps: 30
 
+agents:
+  # Default agent selected when creating a new session: claude, codex,
+  # opencode, or pi. Each runtime can be a scalar bin name or a map.
+  default: claude
+  claude:
+    bin: claude
+    args: []
+  codex:
+    bin: codex
+    args: []
+  opencode:
+    bin: opencode
+    args: []
+  pi:
+    bin: pi
+    args: []
+
 keymap:
   # Modifiers: ctrl, alt, shift. Combine with '+'. Named keys: enter, esc,
   # space, tab, backspace, left/right/up/down. Literal punctuation works

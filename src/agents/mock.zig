@@ -52,19 +52,14 @@ pub const Adapter = struct {
 };
 
 /// Append the default scripted reply to a session via the provider. Caller
-/// passes a prompt (added as a user entry first) and a monotonic clock in ms.
+/// owns the user entry and passes a monotonic clock in ms.
 pub fn runScripted(
     sp: state.StateProvider,
     session_id: []const u8,
     prompt: []const u8,
     now_ms: i64,
 ) !void {
-    try sp.appendLog(session_id, .{
-        .timestamp_ms = now_ms,
-        .kind = .user,
-        .content = prompt,
-        .meta = "",
-    });
+    _ = prompt;
 
     var t = now_ms;
     for (default_script) |step| {

@@ -7,7 +7,7 @@ const dashboard = @import("screens/dashboard.zig");
 const new_session = @import("screens/new_session.zig");
 const session_screen = @import("screens/session.zig");
 const mock = @import("agents/mock.zig");
-const claude_adapter = @import("agents/claude.zig");
+const cli_adapter = @import("agents/cli.zig");
 const registry_mod = @import("agents/registry.zig");
 const runner = @import("agents/runner.zig");
 
@@ -27,6 +27,9 @@ const Event = union(enum) {
     winsize: vaxis.Winsize,
     focus_in,
     focus_out,
+    paste_start,
+    paste_end,
+    paste: []const u8,
     tick,
     start_pending_turn,
 };
@@ -63,7 +66,7 @@ fn printHelp() void {
         \\  state check                   Inspect ~/.atelier, clean known demo
         \\                                data, and report project / session counts.
         \\  agents [names…]               Probe installed coding-agent CLIs
-        \\                                (default: claude, codex, opencode).
+        \\                                (default: claude, codex, opencode, pi).
         \\
         \\FILES
         \\  ~/.atelier/config.yaml        User config (keymap, terminal, defaults).
@@ -74,7 +77,7 @@ fn printHelp() void {
         \\  Ctrl+N         new session        Ctrl+K     command palette (todo)
         \\  Enter          open first session Esc        back to dashboard
         \\  i              toggle inspector   Shift+Tab  build/plan mode
-        \\  Ctrl+Enter     send prompt / launch
+        \\  /plan <task>   app-level plan     Ctrl+Enter send prompt / launch
         \\  j / k          scroll timeline    Tab        next form field
         \\  q | Ctrl+C     quit
         \\  All keys are rebindable in ~/.atelier/config.yaml.
@@ -210,7 +213,7 @@ fn runAgentsSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void
             \\
             \\USAGE
             \\  atelier agents                 Probe the default set
-            \\                                 (claude, codex, opencode).
+            \\                                 (claude, codex, opencode, pi).
             \\  atelier agents <name>…         Probe specific binaries by name.
             \\
         , .{});
@@ -219,7 +222,7 @@ fn runAgentsSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void
     var reg = registry_mod.Registry.init(allocator);
     defer reg.deinit();
 
-    const defaults = [_][]const u8{ "claude", "codex", "opencode" };
+    const defaults = [_][]const u8{ "claude", "codex", "opencode", "pi" };
     const bins: []const []const u8 = if (args.len == 0) &defaults else blk: {
         const slice = try allocator.alloc([]const u8, args.len);
         for (args, 0..) |a, i| slice[i] = a;
@@ -247,7 +250,14 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
     var tty = try vaxis.Tty.init(&tty_buffer);
     defer tty.deinit();
 
-    var vx = try vaxis.init(allocator, .{});
+    var vx = try vaxis.init(allocator, .{
+        .kitty_keyboard_flags = .{
+            .disambiguate = true,
+            .report_alternate_keys = true,
+            .report_all_as_ctl_seqs = true,
+            .report_text = true,
+        },
+    });
     defer vx.deinit(allocator, tty.writer());
 
     var loop: vaxis.Loop(Event) = .{ .tty = &tty, .vaxis = &vx };
@@ -257,12 +267,14 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
 
     try vx.enterAltScreen(tty.writer());
     try vx.queryTerminal(tty.writer(), 1 * std.time.ns_per_s);
+    try vx.setBracketedPaste(tty.writer(), true);
 
     const p = theme.default;
     const user_name = std.posix.getenv("USER") orelse "user";
 
     var route: Route = .dashboard;
     var ns = new_session.State.init(allocator);
+    ns.applyDefaults(cfg);
     defer ns.deinit();
     var ss = session_screen.State.init(allocator);
     defer ss.deinit();
@@ -276,18 +288,23 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
     var toast_text: []const u8 = "";
     var toast_until_ms: i64 = 0;
     const toast_ms: i64 = 2000;
+    var key_debug_buf: [256]u8 = undefined;
+    const debug_keys_enabled = std.posix.getenv("ATELIER_DEBUG_KEYS") != null;
 
     var mock_adapter = mock.Adapter.init(allocator);
-    var claude_a = claude_adapter.Adapter.init(allocator, "claude", &.{});
-
-    var reg = registry_mod.Registry.init(allocator);
-    defer reg.deinit();
+    var claude_a = cli_adapter.Adapter.init(allocator, .claude, cfg.agents.claude.bin, cfg.agents.claude.args);
+    var codex_a = cli_adapter.Adapter.init(allocator, .codex, cfg.agents.codex.bin, cfg.agents.codex.args);
+    var opencode_a = cli_adapter.Adapter.init(allocator, .opencode, cfg.agents.opencode.bin, cfg.agents.opencode.args);
+    var pi_a = cli_adapter.Adapter.init(allocator, .pi, cfg.agents.pi.bin, cfg.agents.pi.args);
 
     var current_session_id: ?[]u8 = null;
     defer if (current_session_id) |id| allocator.free(id);
     var pending_turn: ?PendingTurn = null;
     defer clearPendingTurn(allocator, &pending_turn);
     var tick_phase: u32 = 0;
+    var bracketed_paste_active = false;
+    var bracketed_paste: std.ArrayList(u8) = .empty;
+    defer bracketed_paste.deinit(allocator);
 
     var tick_stop: std.atomic.Value(bool) = .init(false);
     var tick_ctx = TickThreadCtx{
@@ -305,8 +322,26 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
         const event = loop.nextEvent();
         switch (event) {
             .key_press => |key| key_handled: {
+                if (bracketed_paste_active) {
+                    appendBracketedPasteKey(&bracketed_paste, allocator, key) catch {};
+                    break :key_handled;
+                }
+
                 // Expire any pending toast on the next keypress.
                 if (toast_text.len > 0) toast_text = "";
+
+                if (debug_keys_enabled) {
+                    const mods_byte: u8 = @bitCast(key.mods);
+                    const text_slice = key.text orelse "";
+                    const shifted_cp: u32 = if (key.shifted_codepoint) |c| c else 0;
+                    const base_cp: u32 = if (key.base_layout_codepoint) |c| c else 0;
+                    const msg = std.fmt.bufPrint(
+                        &key_debug_buf,
+                        "key cp=0x{X:0>2} mods=0x{X:0>2} text='{s}' shifted=0x{X} base=0x{X}",
+                        .{ key.codepoint, mods_byte, text_slice, shifted_cp, base_cp },
+                    ) catch "key debug format failed";
+                    setToast(&toast_text, &toast_until_ms, toast_ms * 3, msg);
+                }
 
                 // Help overlay swallows the next keypress and closes.
                 if (show_help) {
@@ -321,7 +356,7 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                     if (cfg.lookup(.global, key)) |action| switch (action) {
                         .quit => break :tui_loop,
                         .new_session => {
-                            ns.reset();
+                            ns.resetWithDefaults(cfg);
                             route = .new_session;
                             break :key_handled;
                         },
@@ -346,7 +381,7 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                         var consumed = true;
                         switch (action) {
                             .new_session => {
-                                ns.reset();
+                                ns.resetWithDefaults(cfg);
                                 route = .new_session;
                             },
                             .command_palette => setToast(&toast_text, &toast_until_ms, toast_ms, "Command palette — coming soon"),
@@ -516,18 +551,26 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                                     const maybe = sp.getSession(a, id) catch null;
                                     const sess = maybe orelse continue;
                                     const projects = sp.listProjects(a) catch &.{};
-                                    const prompt = session_screen.takeSubmission(allocator, &ss, sp, sess, projects) catch continue;
-                                    defer allocator.free(prompt);
-                                    if (std.mem.trim(u8, prompt, " \t\r\n").len > 0) {
-                                        const backend = pickBackend(
-                                            &reg,
+                                    var submission = session_screen.takeSubmission(allocator, &ss, sp, sess, projects) catch continue;
+                                    defer submission.deinit(allocator);
+                                    if (std.mem.trim(u8, submission.display_prompt, " \t\r\n").len > 0 or submission.attachments.len > 0) {
+                                        const backend = pickBackendForName(
+                                            sess.backend,
                                             &mock_adapter,
                                             &claude_a,
-                                            sp,
-                                            allocator,
-                                            id,
+                                            &codex_a,
+                                            &opencode_a,
+                                            &pi_a,
                                         );
-                                        backend.runTurn(sp, id, prompt) catch |e| {
+                                        spawnTurnDispatch(
+                                            allocator,
+                                            backend,
+                                            sp,
+                                            id,
+                                            submission.display_prompt,
+                                            submission.attachments,
+                                            submission.backend_prompt,
+                                        ) catch |e| {
                                             std.log.warn("agent run failed: {s}", .{@errorName(e)});
                                         };
                                     }
@@ -537,6 +580,43 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                     },
                 }
             },
+            .paste_start => {
+                bracketed_paste_active = true;
+                bracketed_paste.clearRetainingCapacity();
+            },
+            .paste_end => {
+                bracketed_paste_active = false;
+                if (bracketed_paste.items.len > 0) {
+                    handlePastePayload(
+                        allocator,
+                        &route,
+                        &ns,
+                        &ss,
+                        sp,
+                        current_session_id,
+                        bracketed_paste.items,
+                        &toast_text,
+                        &toast_until_ms,
+                        toast_ms,
+                    );
+                    bracketed_paste.clearRetainingCapacity();
+                }
+            },
+            .paste => |text| {
+                defer allocator.free(text);
+                handlePastePayload(
+                    allocator,
+                    &route,
+                    &ns,
+                    &ss,
+                    sp,
+                    current_session_id,
+                    text,
+                    &toast_text,
+                    &toast_until_ms,
+                    toast_ms,
+                );
+            },
             .tick => tick_phase +%= 1,
             .start_pending_turn => {
                 if (pending_turn) |turn| {
@@ -545,9 +625,11 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                     startPendingTurn(
                         allocator,
                         sp,
-                        &reg,
                         &mock_adapter,
                         &claude_a,
+                        &codex_a,
+                        &opencode_a,
+                        &pi_a,
                         turn,
                     ) catch |e| {
                         std.log.warn("agent run failed: {s}", .{@errorName(e)});
@@ -614,6 +696,53 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
         if (show_help) drawHelpOverlay(fa, root, cfg, p, scopeFor(route)) catch {};
 
         try vx.render(tty.writer());
+    }
+}
+
+fn appendBracketedPasteKey(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, key: vaxis.Key) !void {
+    if (key.text) |text| {
+        try buf.appendSlice(allocator, text);
+        return;
+    }
+    if (key.matches(vaxis.Key.enter, .{})) {
+        try buf.append(allocator, '\n');
+        return;
+    }
+    if (key.matches(vaxis.Key.tab, .{})) {
+        try buf.append(allocator, '\t');
+    }
+}
+
+fn handlePastePayload(
+    allocator: std.mem.Allocator,
+    route: *Route,
+    ns: *new_session.State,
+    ss: *session_screen.State,
+    sp: state.StateProvider,
+    current_session_id: ?[]const u8,
+    text: []const u8,
+    toast_text: *[]const u8,
+    toast_until_ms: *i64,
+    toast_ms: i64,
+) void {
+    switch (route.*) {
+        .new_session => {
+            new_session.handlePaste(ns, text) catch {};
+        },
+        .session => {
+            const id = current_session_id orelse return;
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const sess = sp.getSession(a, id) catch null orelse return;
+            const projects = sp.listProjects(a) catch &.{};
+            const result = session_screen.handlePaste(a, ss, text, sess, projects) catch return;
+            if (result.attached_images > 0) {
+                const msg = if (result.attached_images == 1) "Attached image" else "Attached images";
+                setToast(toast_text, toast_until_ms, toast_ms, msg);
+            }
+        },
+        .dashboard => {},
     }
 }
 
@@ -788,35 +917,47 @@ fn renderBindings(
     return row;
 }
 
-/// Resolve the appropriate backend for the current session. Reads the
-/// session from disk (cheap — same path used by render) and picks:
-/// - "claude" → real adapter, if registry says the binary is installed.
-/// - "mock" or anything else → mock adapter.
-fn pickBackend(
-    reg: *registry_mod.Registry,
+/// Resolve the appropriate backend for the current session. The session's
+/// `backend` field is set by the new-session model/agent picker. Unknown
+/// backend names fall back to the scripted mock adapter.
+fn pickBackendForName(
+    backend_name: []const u8,
     mock_a: *mock.Adapter,
-    claude_a: *claude_adapter.Adapter,
-    sp: state.StateProvider,
-    gpa: std.mem.Allocator,
-    session_id: []const u8,
+    claude_a: *cli_adapter.Adapter,
+    codex_a: *cli_adapter.Adapter,
+    opencode_a: *cli_adapter.Adapter,
+    pi_a: *cli_adapter.Adapter,
 ) runner.Backend {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const session = sp.getSession(a, session_id) catch return mock_a.backend();
-    const s = session orelse return mock_a.backend();
-    if (std.mem.eql(u8, s.backend, "claude")) {
-        const avail = reg.probe("claude") catch {
-            return mock_a.backend();
-        };
-        if (avail.installed) return claude_a.backend();
-    }
+    if (std.mem.eql(u8, backend_name, "claude")) return claude_a.backend();
+    if (std.mem.eql(u8, backend_name, "codex")) return codex_a.backend();
+    if (std.mem.eql(u8, backend_name, "opencode")) return opencode_a.backend();
+    if (std.mem.eql(u8, backend_name, "pi")) return pi_a.backend();
     return mock_a.backend();
 }
 
 const PendingTurn = struct {
     session_id: []u8,
+    backend_name: []u8,
     prompt: []u8,
+};
+
+const DispatchTurn = struct {
+    gpa: std.mem.Allocator,
+    backend: runner.Backend,
+    sp: state.StateProvider,
+    session_id: []u8,
+    display_prompt: []u8,
+    backend_prompt: []u8,
+    attachments: []state.LogAttachment,
+
+    fn deinit(self: *DispatchTurn) void {
+        self.gpa.free(self.session_id);
+        self.gpa.free(self.display_prompt);
+        self.gpa.free(self.backend_prompt);
+        for (self.attachments) |*attachment| attachment.deinit(self.gpa);
+        self.gpa.free(self.attachments);
+        self.gpa.destroy(self);
+    }
 };
 
 const PreparedSessionLaunch = struct {
@@ -840,6 +981,7 @@ fn tickThreadMain(ctx: *TickThreadCtx) void {
 
 fn clearOwnedPendingTurn(a: std.mem.Allocator, turn: PendingTurn) void {
     a.free(turn.session_id);
+    a.free(turn.backend_name);
     a.free(turn.prompt);
 }
 
@@ -860,21 +1002,90 @@ fn prepareNewSessionLaunch(
         .launched_id = try gpa.dupe(u8, submission.session.id),
         .pending_turn = if (submission.initial_task.len > 0) .{
             .session_id = try gpa.dupe(u8, submission.session.id),
+            .backend_name = try gpa.dupe(u8, submission.session.backend),
             .prompt = try gpa.dupe(u8, submission.initial_task),
         } else null,
+    };
+}
+
+fn dupeLogAttachments(a: std.mem.Allocator, attachments: []const state.LogAttachment) ![]state.LogAttachment {
+    const out = try a.alloc(state.LogAttachment, attachments.len);
+    var written: usize = 0;
+    errdefer {
+        for (out[0..written]) |*attachment| attachment.deinit(a);
+        a.free(out);
+    }
+
+    for (attachments, 0..) |attachment, idx| {
+        out[idx] = .{
+            .kind = attachment.kind,
+            .label = try a.dupe(u8, attachment.label),
+        };
+        written = idx + 1;
+    }
+    return out;
+}
+
+fn spawnTurnDispatch(
+    gpa: std.mem.Allocator,
+    backend: runner.Backend,
+    sp: state.StateProvider,
+    session_id: []const u8,
+    display_prompt: []const u8,
+    attachments: []const state.LogAttachment,
+    backend_prompt: []const u8,
+) !void {
+    var ctx = try gpa.create(DispatchTurn);
+    errdefer gpa.destroy(ctx);
+    ctx.* = .{
+        .gpa = gpa,
+        .backend = backend,
+        .sp = sp,
+        .session_id = try gpa.dupe(u8, session_id),
+        .display_prompt = try gpa.dupe(u8, display_prompt),
+        .backend_prompt = try gpa.dupe(u8, backend_prompt),
+        .attachments = try dupeLogAttachments(gpa, attachments),
+    };
+    errdefer ctx.deinit();
+
+    const thread = try std.Thread.spawn(.{}, dispatchTurnMain, .{ctx});
+    thread.detach();
+}
+
+fn dispatchTurnMain(ctx: *DispatchTurn) void {
+    defer ctx.deinit();
+
+    runner.appendUserTurn(ctx.sp, ctx.session_id, ctx.display_prompt, ctx.attachments) catch |err| {
+        std.log.warn("user log append failed: {s}", .{@errorName(err)});
+    };
+    ctx.backend.runTurn(ctx.sp, ctx.session_id, ctx.backend_prompt) catch |err| {
+        std.log.warn("agent run failed: {s}", .{@errorName(err)});
+        runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "(failed to start backend)", @errorName(err));
     };
 }
 
 fn startPendingTurn(
     gpa: std.mem.Allocator,
     sp: state.StateProvider,
-    reg: *registry_mod.Registry,
     mock_a: *mock.Adapter,
-    claude_a: *claude_adapter.Adapter,
+    claude_a: *cli_adapter.Adapter,
+    codex_a: *cli_adapter.Adapter,
+    opencode_a: *cli_adapter.Adapter,
+    pi_a: *cli_adapter.Adapter,
     turn: PendingTurn,
 ) !void {
-    const backend = pickBackend(reg, mock_a, claude_a, sp, gpa, turn.session_id);
-    try backend.runTurn(sp, turn.session_id, turn.prompt);
+    const backend = pickBackendForName(turn.backend_name, mock_a, claude_a, codex_a, opencode_a, pi_a);
+    const plan_body = runner.planCommandBody(turn.prompt);
+    const display_prompt = plan_body orelse turn.prompt;
+    if (std.mem.trim(u8, display_prompt, " \t\r\n").len == 0) return;
+
+    if (plan_body != null) {
+        const backend_prompt = try runner.composePlanningPrompt(gpa, display_prompt);
+        defer gpa.free(backend_prompt);
+        try spawnTurnDispatch(gpa, backend, sp, turn.session_id, display_prompt, &.{}, backend_prompt);
+    } else {
+        try spawnTurnDispatch(gpa, backend, sp, turn.session_id, display_prompt, &.{}, display_prompt);
+    }
 }
 
 fn runningSessionCount(gpa: std.mem.Allocator, sp: state.StateProvider) u32 {
@@ -920,6 +1131,8 @@ test "session insert mode keeps prompt keys ahead of global shortcuts" {
     try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = '?', .text = "?" }));
     try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = vaxis.Key.escape }));
     try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'c', .mods = .{ .ctrl = true } }));
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'j', .mods = .{ .ctrl = true, .shift = true } }));
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'J', .mods = .{ .ctrl = true, .shift = true } }));
     try std.testing.expect(!screenOwnsKeyBeforeGlobal(.dashboard, &ns, &ss, .{ .codepoint = 'q', .text = "q" }));
     try std.testing.expect(!screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'n', .text = "n", .mods = .{ .ctrl = true } }));
 
@@ -1015,29 +1228,48 @@ test "startPendingTurn sends initial task through backend once" {
         .log = &.{},
     });
 
-    var reg = registry_mod.Registry.init(std.testing.allocator);
-    defer reg.deinit();
     var mock_adapter = mock.Adapter.init(std.testing.allocator);
-    var claude_a = claude_adapter.Adapter.init(std.testing.allocator, "definitely-not-a-real-claude-bin", &.{});
+    var claude_a = cli_adapter.Adapter.init(std.testing.allocator, .claude, "definitely-not-a-real-claude-bin", &.{});
+    var codex_a = cli_adapter.Adapter.init(std.testing.allocator, .codex, "definitely-not-a-real-codex-bin", &.{});
+    var opencode_a = cli_adapter.Adapter.init(std.testing.allocator, .opencode, "definitely-not-a-real-opencode-bin", &.{});
+    var pi_a = cli_adapter.Adapter.init(std.testing.allocator, .pi, "definitely-not-a-real-pi-bin", &.{});
 
     const turn: PendingTurn = .{
         .session_id = try std.testing.allocator.dupe(u8, "s-new-1"),
+        .backend_name = try std.testing.allocator.dupe(u8, "mock"),
         .prompt = try std.testing.allocator.dupe(u8, "explain the project layout"),
     };
     defer clearOwnedPendingTurn(std.testing.allocator, turn);
 
-    try startPendingTurn(std.testing.allocator, sp, &reg, &mock_adapter, &claude_a, turn);
+    try startPendingTurn(std.testing.allocator, sp, &mock_adapter, &claude_a, &codex_a, &opencode_a, &pi_a, turn);
+
+    const deadline_ns = std.time.nanoTimestamp() + (2 * std.time.ns_per_s);
+    var saw_expected_log = false;
+    while (std.time.nanoTimestamp() < deadline_ns) {
+        var read_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        const maybe_loaded = try sp.getSession(read_arena.allocator(), "s-new-1");
+        if (maybe_loaded) |loaded| {
+            if (loaded.log.len >= 5) {
+                saw_expected_log = true;
+                read_arena.deinit();
+                break;
+            }
+        }
+        read_arena.deinit();
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
 
     var read_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer read_arena.deinit();
-    const session = (try sp.getSession(read_arena.allocator(), "s-new-1")) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(usize, 5), session.log.len);
-    try std.testing.expectEqual(state.LogKind.user, session.log[0].kind);
-    try std.testing.expectEqualStrings("explain the project layout", session.log[0].content);
-    try std.testing.expectEqual(state.LogKind.reasoning, session.log[1].kind);
+    const loaded = (try sp.getSession(read_arena.allocator(), "s-new-1")) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(saw_expected_log);
+    try std.testing.expectEqual(@as(usize, 5), loaded.log.len);
+    try std.testing.expectEqual(state.LogKind.user, loaded.log[0].kind);
+    try std.testing.expectEqualStrings("explain the project layout", loaded.log[0].content);
+    try std.testing.expectEqual(state.LogKind.reasoning, loaded.log[1].kind);
 
     var user_count: usize = 0;
-    for (session.log) |entry| {
+    for (loaded.log) |entry| {
         if (entry.kind == .user and std.mem.eql(u8, entry.content, "explain the project layout")) user_count += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), user_count);

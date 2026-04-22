@@ -12,6 +12,17 @@ pub const ProjectStatus = enum { active, idle, archived };
 pub const SessionStatus = enum { running, paused, completed, failed };
 pub const LogKind = enum { user, agent, reasoning, tool, complete };
 
+pub const LogAttachmentKind = enum { file, image, session };
+
+pub const LogAttachment = struct {
+    kind: LogAttachmentKind,
+    label: []const u8,
+
+    pub fn deinit(self: *LogAttachment, a: Allocator) void {
+        a.free(self.label);
+    }
+};
+
 pub const Project = struct {
     id: []const u8,
     name: []const u8,
@@ -27,6 +38,7 @@ pub const LogEntry = struct {
     kind: LogKind,
     content: []const u8,
     meta: []const u8 = "",
+    attachments: []const LogAttachment = &.{},
 };
 
 pub const Session = struct {
@@ -650,6 +662,50 @@ test "append log persists" {
     try std.testing.expectEqual(@as(usize, 1), s.log.len);
     try std.testing.expectEqual(@as(i64, 42), s.updated_at_ms);
     try std.testing.expect(std.mem.eql(u8, s.log[0].content, "hello"));
+}
+
+test "append log persists attachment summaries" {
+    const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-append-attachments" });
+    defer std.testing.allocator.free(tmp_base);
+    std.fs.cwd().deleteTree(tmp_base) catch {};
+
+    var jp = try JsonProvider.init(std.testing.allocator, tmp_base);
+    defer jp.deinit();
+    const sp = jp.provider();
+
+    try sp.createSession(.{
+        .id = "t1",
+        .project_id = "x",
+        .title = "t",
+        .model = "opus-4.6",
+        .backend = "mock",
+        .branch = "main",
+        .status = .running,
+        .status_text = "",
+        .progress = 0,
+        .started_at_ms = 0,
+        .updated_at_ms = 0,
+        .tokens = 0,
+        .log = &.{},
+    });
+
+    try sp.appendLog("t1", .{
+        .timestamp_ms = 42,
+        .kind = .user,
+        .content = "count these",
+        .meta = "",
+        .attachments = &[_]LogAttachment{
+            .{ .kind = .image, .label = "Screenshot 2026-04-23 at 09.49.57.png" },
+        },
+    });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const s = (try sp.getSession(arena.allocator(), "t1")) orelse return error.TestMissingSession;
+    try std.testing.expectEqual(@as(usize, 1), s.log.len);
+    try std.testing.expectEqual(@as(usize, 1), s.log[0].attachments.len);
+    try std.testing.expectEqual(LogAttachmentKind.image, s.log[0].attachments[0].kind);
+    try std.testing.expectEqualStrings("Screenshot 2026-04-23 at 09.49.57.png", s.log[0].attachments[0].label);
 }
 
 test "delete session removes persisted json" {

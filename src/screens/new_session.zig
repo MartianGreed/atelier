@@ -16,24 +16,42 @@ pub const Model = struct {
     description: []const u8,
 };
 
-pub const models: [3]Model = .{
+pub const models: [6]Model = .{
     .{
         .id = "opus-4.6",
-        .label = "opus-4.6",
+        .label = "Claude Opus",
         .backend = "claude",
         .description = "Deep reasoning for complex rewrites and architecture.",
     },
     .{
         .id = "sonnet-4.6",
-        .label = "sonnet-4.6",
+        .label = "Claude Sonnet",
         .backend = "claude",
         .description = "Balanced speed and quality for most coding tasks.",
     },
     .{
         .id = "haiku-4.5",
-        .label = "haiku-4.5",
+        .label = "Claude Haiku",
         .backend = "claude",
         .description = "Fast and affordable for small tasks and refactors.",
+    },
+    .{
+        .id = "codex",
+        .label = "Codex",
+        .backend = "codex",
+        .description = "OpenAI Codex CLI via `codex exec`.",
+    },
+    .{
+        .id = "opencode",
+        .label = "OpenCode",
+        .backend = "opencode",
+        .description = "OpenCode CLI via `opencode run`.",
+    },
+    .{
+        .id = "pi",
+        .label = "Pi",
+        .backend = "pi",
+        .description = "Pi coding agent via `pi --print`.",
     },
 };
 
@@ -68,6 +86,15 @@ pub const State = struct {
         self.selected_model = 0;
     }
 
+    pub fn resetWithDefaults(self: *State, cfg: *const config.Config) void {
+        self.reset();
+        self.applyDefaults(cfg);
+    }
+
+    pub fn applyDefaults(self: *State, cfg: *const config.Config) void {
+        self.selected_model = defaultModelIndex(cfg.agents.default, cfg.defaults.model);
+    }
+
     pub fn prefillFromSession(self: *State, session: state.Session) !void {
         self.project.clearAndFree();
         self.task.clearAndFree();
@@ -90,6 +117,23 @@ pub const State = struct {
         self.focused = .task;
     }
 };
+
+fn defaultModelIndex(default_agent: []const u8, default_model: []const u8) u8 {
+    var first_agent_match: ?u8 = null;
+    for (models, 0..) |m, idx| {
+        const i: u8 = @intCast(idx);
+        if (std.mem.eql(u8, m.backend, default_agent)) {
+            if (first_agent_match == null) first_agent_match = i;
+            if (std.mem.eql(u8, m.id, default_model)) return i;
+        }
+    }
+    if (first_agent_match) |i| return i;
+
+    for (models, 0..) |m, idx| {
+        if (std.mem.eql(u8, m.id, default_model)) return @intCast(idx);
+    }
+    return 0;
+}
 
 pub const SubmitOutcome = enum { none, cancel, submit };
 
@@ -155,6 +199,14 @@ pub fn handleKey(s: *State, key: vaxis.Key) !KeyResult {
         .task => try s.task.update(.{ .key_press = key }),
     }
     return .{};
+}
+
+pub fn handlePaste(s: *State, text: []const u8) !void {
+    switch (s.focused) {
+        .project => try s.project.insertSliceAtCursor(text),
+        .task => try s.task.insertSliceAtCursor(text),
+        .model => {},
+    }
 }
 
 /// Build a session submission from the current form state. Caller owns all
@@ -314,9 +366,9 @@ fn drawForm(body: vaxis.Window, p: theme.Palette, s: *State) void {
     y += 3;
 
     // Block 02: Model
-    y = drawBlock(body, form_x, form_w, y, p, "02", "Model", "default: opus-4.6", s.focused == .model);
+    y = drawBlock(body, form_x, form_w, y, p, "02", "Agent", "default from config", s.focused == .model);
     drawModelCards(body, form_x, form_w, y, p, s);
-    y += 6;
+    y += modelCardsHeight() + 1;
 
     // Block 03: Initial task
     y = drawBlock(body, form_x, form_w, y, p, "03", "Initial task", "markdown supported", s.focused == .task);
@@ -397,19 +449,33 @@ fn drawProjectInput(body: vaxis.Window, x: u16, w: u16, y: u16, p: theme.Palette
     }
 }
 
+fn modelCardsHeight() u16 {
+    const card_h: u16 = 5;
+    const row_gap: u16 = 1;
+    const cols_n: usize = 3;
+    const rows: u16 = @intCast((models.len + cols_n - 1) / cols_n);
+    return rows * card_h + (rows - 1) * row_gap;
+}
+
 fn drawModelCards(body: vaxis.Window, x: u16, w: u16, y: u16, p: theme.Palette, s: *State) void {
     const h: u16 = 5;
     if (y + h > body.height) return;
     const gap: u16 = 2;
-    const card_w: u16 = if (w >= 3 * 12 + 2 * gap) (w - 2 * gap) / 3 else w / 3;
+    const row_gap: u16 = 1;
+    const cols: u16 = 3;
+    const cols_n: usize = 3;
+    const card_w: u16 = if (w >= cols * 12 + (cols - 1) * gap) (w - (cols - 1) * gap) / cols else w / cols;
 
     for (models, 0..) |m, i| {
-        const cx: u16 = x + @as(u16, @intCast(i)) * (card_w + gap);
-        if (cx + card_w > body.width) continue;
+        const col: u16 = @intCast(i % cols_n);
+        const row: u16 = @intCast(i / cols_n);
+        const cx: u16 = x + col * (card_w + gap);
+        const cy: u16 = y + row * (h + row_gap);
+        if (cx + card_w > body.width or cy + h > body.height) continue;
         const selected = s.selected_model == i;
         const focused_sel = selected and s.focused == .model;
 
-        const card = body.child(.{ .x_off = @intCast(cx), .y_off = @intCast(y), .width = card_w, .height = h });
+        const card = body.child(.{ .x_off = @intCast(cx), .y_off = @intCast(cy), .width = card_w, .height = h });
         widgets.fillBg(card, if (selected) p.surface_select else p.surface);
         const border_fg = if (focused_sel) p.text else if (selected) p.muted else p.border;
         widgets.roundedBorder(card, border_fg, if (selected) p.surface_select else p.surface);
@@ -473,6 +539,23 @@ fn drawTaskInput(body: vaxis.Window, x: u16, w: u16, y: u16, p: theme.Palette, s
             widgets.printLeft(input_win, 0, @intCast(first.len), &seg2);
         }
     }
+}
+
+test "default agent selects matching model" {
+    const src =
+        \\agents:
+        \\  default: pi
+        \\defaults:
+        \\  model: opus-4.6
+        \\
+    ;
+    var cfg = try config.parse(std.testing.allocator, src);
+    defer cfg.deinit();
+
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    s.applyDefaults(&cfg);
+    try std.testing.expectEqualStrings("pi", models[s.selected_model].backend);
 }
 
 test "prefillFromSession copies project and model then focuses task" {

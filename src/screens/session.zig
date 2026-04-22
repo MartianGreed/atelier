@@ -8,6 +8,9 @@ const theme = @import("../theme.zig");
 const state = @import("../state.zig");
 const widgets = @import("../widgets.zig");
 const config = @import("../config.zig");
+const runner = @import("../agents/runner.zig");
+
+const zigimg = vaxis.zigimg;
 
 pub const Focus = enum { prompt, timeline, sidebar };
 pub const Mode = enum { normal, insert };
@@ -15,6 +18,7 @@ pub const PromptMode = enum { build, plan };
 
 const Attachment = union(enum) {
     file: FileAttachment,
+    image: ImageAttachment,
     session: SessionAttachment,
 
     fn deinit(self: *Attachment, a: std.mem.Allocator) void {
@@ -22,6 +26,10 @@ const Attachment = union(enum) {
             .file => |*file| {
                 a.free(file.relative_path);
                 a.free(file.label);
+            },
+            .image => |*image| {
+                a.free(image.absolute_path);
+                a.free(image.label);
             },
             .session => |*sess| {
                 a.free(sess.session_id);
@@ -33,6 +41,7 @@ const Attachment = union(enum) {
     fn label(self: Attachment) []const u8 {
         return switch (self) {
             .file => |file| file.label,
+            .image => |image| image.label,
             .session => |sess| sess.label,
         };
     }
@@ -43,9 +52,39 @@ const FileAttachment = struct {
     label: []u8,
 };
 
+const ImageAttachment = struct {
+    absolute_path: []u8,
+    label: []u8,
+    format: ImageFormat,
+    width: u32,
+    height: u32,
+    size_bytes: u64,
+};
+
+const ImageFormat = enum { png, jpg, jpeg, webp, gif };
+
 const SessionAttachment = struct {
     session_id: []u8,
     label: []u8,
+};
+
+pub const PasteResult = struct {
+    attached_images: usize = 0,
+    inserted_text: bool = false,
+};
+
+pub const Submission = struct {
+    backend_prompt: []const u8,
+    display_prompt: []const u8,
+    attachments: []state.LogAttachment,
+
+    pub fn deinit(self: *Submission, a: std.mem.Allocator) void {
+        a.free(self.backend_prompt);
+        a.free(self.display_prompt);
+        for (self.attachments) |*attachment| attachment.deinit(a);
+        a.free(self.attachments);
+        self.* = undefined;
+    }
 };
 
 const PromptOverlayKind = enum { session_picker, file_picker };
@@ -204,6 +243,8 @@ pub fn ownsKeyBeforeGlobal(s: *const State, key: vaxis.Key) bool {
         if (key.matches(vaxis.Key.tab, .{ .shift = true })) return true;
         if (s.prompt_mode == .plan and (key.matches('@', .{}) or key.matches('#', .{}))) return true;
         if (s.focus != .prompt) return false;
+        if (isPromptNewlineKey(key)) return true;
+        if (key.matches(vaxis.Key.up, .{}) or key.matches(vaxis.Key.down, .{})) return true;
         return widgets.textInputOwnsKey(key);
     }
 
@@ -252,6 +293,26 @@ pub fn handleKey(s: *State, key: vaxis.Key, cfg: *const config.Config) !Outcome 
         }
         if (key.matches(vaxis.Key.backspace, .{}) and promptBufferLen(s) == 0 and s.attachments.items.len > 0) {
             removeLastAttachment(s);
+            return .none;
+        }
+        if (isPromptNewlineKey(key)) {
+            s.focus = .prompt;
+            try insertNormalizedPromptText(s, "\n");
+            return .none;
+        }
+        if (key.matches(vaxis.Key.up, .{})) {
+            s.focus = .prompt;
+            promptCursorMoveUp(s);
+            return .none;
+        }
+        if (key.matches(vaxis.Key.down, .{})) {
+            s.focus = .prompt;
+            promptCursorMoveDown(s);
+            return .none;
+        }
+        if (promptKeyTextNeedsNormalization(key)) |text| {
+            s.focus = .prompt;
+            try insertNormalizedPromptText(s, text);
             return .none;
         }
 
@@ -414,10 +475,229 @@ fn promptBufferLen(s: *const State) usize {
     return s.prompt.buf.realLength();
 }
 
+fn isPromptNewlineKey(key: vaxis.Key) bool {
+    if (!key.mods.ctrl) return false;
+    if (key.mods.alt or key.mods.super or key.mods.hyper or key.mods.meta) return false;
+    if (key.codepoint == 'j' or key.codepoint == 'J') return true;
+    if (key.base_layout_codepoint) |base| {
+        if (base == 'j' or base == 'J') return true;
+    }
+    return false;
+}
+
+const MAX_PROMPT_INPUT_ROWS: u16 = 10;
+
+/// Total lines in the prompt (number of line breaks + 1, minimum 1).
+fn promptLineCount(s: *const State) u16 {
+    var count: u16 = 1;
+    for (s.prompt.buf.firstHalf()) |c| {
+        if (c == '\n' or c == '\r') count += 1;
+    }
+    for (s.prompt.buf.secondHalf()) |c| {
+        if (c == '\n' or c == '\r') count += 1;
+    }
+    return count;
+}
+
+/// Byte offset of the start of the line the cursor is on (within firstHalf).
+fn promptCurrentLineStart(first: []const u8) usize {
+    var i: usize = first.len;
+    while (i > 0) : (i -= 1) {
+        if (first[i - 1] == '\n' or first[i - 1] == '\r') return i;
+    }
+    return 0;
+}
+
+/// Byte offset of the end of the line the cursor is on (within secondHalf,
+/// relative to secondHalf's start; a value of `second.len` means end-of-buffer).
+fn promptCurrentLineEnd(second: []const u8) usize {
+    for (second, 0..) |c, i| if (c == '\n' or c == '\r') return i;
+    return second.len;
+}
+
+/// Display-width column of the cursor on its current line.
+fn promptCursorDisplayCol(s: *const State) u16 {
+    const first = s.prompt.buf.firstHalf();
+    const start = promptCurrentLineStart(first);
+    return lineDisplayWidth(first[start..]);
+}
+
+/// Row of the cursor (0-based) = count of line breaks in firstHalf.
+fn promptCursorRow(s: *const State) u16 {
+    var row: u16 = 0;
+    for (s.prompt.buf.firstHalf()) |c| {
+        if (c == '\n' or c == '\r') row += 1;
+    }
+    return row;
+}
+
+fn lineDisplayWidth(line: []const u8) u16 {
+    var w: u16 = 0;
+    var iter = vaxis.unicode.graphemeIterator(line);
+    while (iter.next()) |g| {
+        const b = g.bytes(line);
+        w += vaxis.gwidth.gwidth(b, .unicode);
+    }
+    return w;
+}
+
+/// Return the byte offset within `line` at which the cumulative display width
+/// first reaches or exceeds `target_col`. Clamps to the end of the line.
+fn byteOffsetForColumn(line: []const u8, target_col: u16) usize {
+    var col: u16 = 0;
+    var offset: usize = 0;
+    var iter = vaxis.unicode.graphemeIterator(line);
+    while (iter.next()) |g| {
+        const b = g.bytes(line);
+        const w: u16 = vaxis.gwidth.gwidth(b, .unicode);
+        if (col + w > target_col) return offset;
+        col += w;
+        offset += b.len;
+    }
+    return offset;
+}
+
+fn promptCursorMoveUp(s: *State) void {
+    const first = s.prompt.buf.firstHalf();
+    const cur_start = promptCurrentLineStart(first);
+    if (cur_start == 0) return;
+    const prev_end = cur_start - 1;
+    var prev_start: usize = 0;
+    var i: usize = prev_end;
+    while (i > 0) : (i -= 1) {
+        if (first[i - 1] == '\n') {
+            prev_start = i;
+            break;
+        }
+    }
+    const target_col = promptCursorDisplayCol(s);
+    const prev_line = first[prev_start..prev_end];
+    const target_byte = byteOffsetForColumn(prev_line, target_col);
+    const new_cursor_offset = prev_start + target_byte;
+    s.prompt.buf.moveGapLeft(first.len - new_cursor_offset);
+}
+
+fn promptCursorMoveDown(s: *State) void {
+    const second = s.prompt.buf.secondHalf();
+    const nl_in_second = promptCurrentLineEnd(second);
+    if (nl_in_second == second.len) return;
+    const next_start = nl_in_second + 1;
+    var next_end: usize = second.len;
+    var j: usize = next_start;
+    while (j < second.len) : (j += 1) {
+        if (second[j] == '\n') {
+            next_end = j;
+            break;
+        }
+    }
+    const target_col = promptCursorDisplayCol(s);
+    const next_line = second[next_start..next_end];
+    const target_byte = byteOffsetForColumn(next_line, target_col);
+    s.prompt.buf.moveGapRight(next_start + target_byte);
+}
+
 fn removeLastAttachment(s: *State) void {
     if (s.attachments.items.len == 0) return;
     var attachment = s.attachments.pop() orelse return;
     attachment.deinit(s.allocator);
+}
+
+fn promptKeyTextNeedsNormalization(key: vaxis.Key) ?[]const u8 {
+    const text = key.text orelse return null;
+    if (std.mem.indexOfAny(u8, text, "\r\n") == null) return null;
+    if (isPromptNewlineKey(key)) return text;
+    if (key.codepoint == vaxis.Key.enter and !key.mods.shift and !key.mods.alt and !key.mods.super and !key.mods.hyper and !key.mods.meta) {
+        if (!key.mods.ctrl) return null;
+        if (key.mods.ctrl and !key.mods.caps_lock and !key.mods.num_lock) return null;
+    }
+    return text;
+}
+
+fn insertNormalizedPromptText(s: *State, text: []const u8) !void {
+    if (std.mem.indexOfAny(u8, text, "\r") == null) {
+        try s.prompt.insertSliceAtCursor(text);
+        return;
+    }
+
+    const normalized = try normalizePromptLineEndings(s.allocator, text);
+    defer s.allocator.free(normalized);
+    try s.prompt.insertSliceAtCursor(normalized);
+}
+
+fn normalizePromptLineEndings(a: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == '\r') {
+            try out.append(a, '\n');
+            if (i + 1 < text.len and text[i + 1] == '\n') i += 1;
+            continue;
+        }
+        try out.append(a, c);
+    }
+    return out.toOwnedSlice(a);
+}
+
+pub fn handlePaste(
+    a: std.mem.Allocator,
+    s: *State,
+    text: []const u8,
+    session: state.Session,
+    projects: []const state.Project,
+) !PasteResult {
+    if (try maybeAttachDroppedImages(a, s, text, session, projects)) |attached| {
+        return .{ .attached_images = attached };
+    }
+
+    if (s.sidebar_search_active) {
+        try s.sidebar_query.insertSliceAtCursor(text);
+        return .{ .inserted_text = true };
+    }
+    if (s.overlay) |*overlay| {
+        try overlay.query.insertSliceAtCursor(text);
+        overlay.selected = 0;
+        return .{ .inserted_text = true };
+    }
+    if (s.mode == .insert) {
+        s.focus = .prompt;
+        try insertNormalizedPromptText(s, text);
+        return .{ .inserted_text = true };
+    }
+    return .{};
+}
+
+fn maybeAttachDroppedImages(
+    a: std.mem.Allocator,
+    s: *State,
+    text: []const u8,
+    session: state.Session,
+    projects: []const state.Project,
+) !?usize {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const temp = arena.allocator();
+
+    const parsed = try parseDroppedImageAttachments(temp, text, session, projects);
+    if (!parsed.recognized) return null;
+
+    var attached: usize = 0;
+    for (parsed.attachments) |image| {
+        const added = try appendAttachment(s, .{ .image = .{
+            .absolute_path = try s.allocator.dupe(u8, image.absolute_path),
+            .label = try s.allocator.dupe(u8, image.label),
+            .format = image.format,
+            .width = image.width,
+            .height = image.height,
+            .size_bytes = image.size_bytes,
+        } });
+        if (added) attached += 1;
+    }
+    if (attached > 0) {
+        s.focus = .prompt;
+        s.clearPromptOverlay();
+    }
+    return attached;
 }
 
 fn promptScrollAction(cfg: *const config.Config, key: vaxis.Key) ?config.Action {
@@ -487,7 +767,13 @@ const timeline_scroll_step: u16 = 5;
 
 /// Drain the prompt input into an owned string (caller frees via `allocator`).
 pub fn takePrompt(s: *State) ![]const u8 {
-    return s.prompt.toOwnedSlice();
+    const raw = try s.prompt.toOwnedSlice();
+    errdefer s.allocator.free(raw);
+    if (std.mem.indexOfAny(u8, raw, "\r") == null) return raw;
+
+    const normalized = try normalizePromptLineEndings(s.allocator, raw);
+    s.allocator.free(raw);
+    return normalized;
 }
 
 // ─── render ───────────────────────────────────────────────────────────────
@@ -506,7 +792,13 @@ pub fn render(
 ) !void {
     widgets.fillBg(root, p.bg);
 
-    const layout = computeSessionLayout(root.width, root.height, s.inspector_open);
+    const layout = computeSessionLayout(
+        root.width,
+        root.height,
+        s.inspector_open,
+        wantsPromptContext(s),
+        promptLineCount(s),
+    );
 
     try drawTopbar(a, root.child(.{ .height = layout.top_h }), p, session);
 
@@ -548,13 +840,35 @@ const SessionLayout = struct {
     prompt_h: u16,
 };
 
-fn computeSessionLayout(width: u16, height: u16, inspector_open: bool) SessionLayout {
+fn computeSessionLayout(
+    width: u16,
+    height: u16,
+    inspector_open: bool,
+    wants_prompt_context: bool,
+    prompt_line_count: u16,
+) SessionLayout {
     const top_h: u16 = if (height >= 16) 3 else 2;
     const footer_h: u16 = if (height >= 20) 2 else 1;
     const footer_y: u16 = if (height > footer_h) height - footer_h else 0;
     const workspace_y = top_h;
     const workspace_h: u16 = if (height > top_h + footer_h) height - top_h - footer_h else 0;
-    const prompt_h: u16 = if (workspace_h >= 12) 5 else if (workspace_h >= 8) 4 else 0;
+    const base_prompt_h: u16 = if (wants_prompt_context and workspace_h >= 13)
+        6
+    else if (workspace_h >= 12)
+        5
+    else if (workspace_h >= 8)
+        4
+    else
+        0;
+    const extra_input_rows: u16 = @min(
+        prompt_line_count -| 1,
+        MAX_PROMPT_INPUT_ROWS -| 1,
+    );
+    const prompt_cap: u16 = if (workspace_h > 8) workspace_h / 2 else workspace_h;
+    const prompt_h: u16 = if (base_prompt_h == 0)
+        0
+    else
+        @min(base_prompt_h + extra_input_rows, prompt_cap);
 
     const sidebar_w: u16 = if (width >= 150) 40 else if (width >= 116) 34 else if (width >= 84) 30 else 0;
     const inspector_w: u16 = if (!inspector_open or width < 116) 0 else if (width >= 150) 42 else 34;
@@ -1370,9 +1684,12 @@ fn timelineGutter() TimelineGutter {
 fn heightOf(a: std.mem.Allocator, entry: state.LogEntry, w: u16) !u16 {
     // 1 line label + wrapped content lines
     const body_w: u16 = if (entry.kind == .reasoning) w else w -| 6;
-    const wrapped = try markdownLineCount(a, entry.content, body_w);
+    const wrapped = try entryLineCount(a, entry, body_w);
     if (entry.kind == .reasoning) return 1 + wrapped;
-    const body_h: u16 = @max(@as(u16, 4), wrapped + 2);
+    const attachment_rows = if (entry.kind == .user) measureTimelineAttachmentRows(entry.attachments, body_w) else 0;
+    const attachment_pad: u16 = if (attachment_rows > 0) 1 else 0;
+    const content_rows = attachment_rows + attachment_pad + wrapped;
+    const body_h: u16 = @max(@as(u16, 4), content_rows + 2);
     return 1 + body_h;
 }
 
@@ -1516,8 +1833,26 @@ fn drawTimelineEntry(a: std.mem.Allocator, tl: vaxis.Window, p: theme.Palette, c
             .width = body_w,
             .height = body_vis.height,
         });
-        const lines = try renderMarkdownLines(a, entry.content, body_w);
-        drawMarkdownLinesFrom(body_win, p, visual, card_style, lines, body_vis.clip_top);
+        const attachment_rows = if (entry.kind == .user) measureTimelineAttachmentRows(entry.attachments, body_w) else 0;
+        const attachment_pad: u16 = if (attachment_rows > 0) 1 else 0;
+        if (attachment_rows > 0) {
+            drawTimelineAttachmentRows(body_win, p, entry.attachments, body_vis.clip_top);
+        }
+
+        const lines = try entryDisplayLines(a, entry, body_w);
+        const body_offset = attachment_rows + attachment_pad;
+        if (body_offset >= body_vis.clip_top) {
+            const text_y = body_offset - body_vis.clip_top;
+            if (text_y < body_win.height) {
+                const text_win = body_win.child(.{
+                    .y_off = @intCast(text_y),
+                    .height = body_win.height -| text_y,
+                });
+                drawMarkdownLinesFrom(text_win, p, visual, card_style, lines, 0);
+            }
+        } else {
+            drawMarkdownLinesFrom(body_win, p, visual, card_style, lines, body_vis.clip_top - body_offset);
+        }
     }
 }
 
@@ -1613,6 +1948,18 @@ const MarkdownLine = struct {
     kind: MarkdownKind,
 };
 
+fn entryDisplayLines(a: std.mem.Allocator, entry: state.LogEntry, width: u16) ![]MarkdownLine {
+    return switch (entry.kind) {
+        .user => renderLiteralLines(a, entry.content, width),
+        else => renderMarkdownLines(a, entry.content, width),
+    };
+}
+
+fn entryLineCount(a: std.mem.Allocator, entry: state.LogEntry, width: u16) !u16 {
+    const lines = try entryDisplayLines(a, entry, width);
+    return @intCast(@min(lines.len, std.math.maxInt(u16)));
+}
+
 const WrapChunk = struct {
     text: []const u8,
     consumed: usize,
@@ -1628,9 +1975,13 @@ fn renderMarkdownLines(a: std.mem.Allocator, text: []const u8, width: u16) ![]Ma
     var out: std.ArrayList(MarkdownLine) = .empty;
     const safe_w = @max(@as(u16, 1), width);
     var in_code = false;
+    const normalized: []const u8 = if (std.mem.indexOfAny(u8, text, "\r") != null)
+        try normalizePromptLineEndings(a, text)
+    else
+        text;
 
     var source_lines: std.ArrayList([]const u8) = .empty;
-    var split = std.mem.splitScalar(u8, text, '\n');
+    var split = std.mem.splitScalar(u8, normalized, '\n');
     while (split.next()) |raw_line| {
         try source_lines.append(a, std.mem.trimRight(u8, raw_line, "\r"));
     }
@@ -1697,6 +2048,35 @@ fn renderMarkdownLines(a: std.mem.Allocator, text: []const u8, width: u16) ![]Ma
         const cleaned = try cleanInlineMarkdown(a, line);
         try appendWrappedMarkdownLine(a, &out, cleaned, .normal, safe_w, 0, false);
         idx += 1;
+    }
+
+    if (out.items.len == 0) {
+        try appendBlankMarkdownLine(a, &out);
+    }
+    trimTrailingBlankMarkdownLines(&out);
+    return out.toOwnedSlice(a);
+}
+
+fn renderLiteralLines(a: std.mem.Allocator, text: []const u8, width: u16) ![]MarkdownLine {
+    var out: std.ArrayList(MarkdownLine) = .empty;
+    const safe_w = @max(@as(u16, 1), width);
+    const normalized: []const u8 = if (std.mem.indexOfAny(u8, text, "\r") != null)
+        try normalizePromptLineEndings(a, text)
+    else
+        text;
+
+    var source_lines: std.ArrayList([]const u8) = .empty;
+    var split = std.mem.splitScalar(u8, normalized, '\n');
+    while (split.next()) |raw_line| {
+        try source_lines.append(a, std.mem.trimRight(u8, raw_line, "\r"));
+    }
+
+    for (source_lines.items) |line| {
+        if (line.len == 0) {
+            try appendBlankMarkdownLine(a, &out);
+            continue;
+        }
+        try appendWrappedMarkdownLine(a, &out, line, .normal, safe_w, 0, true);
     }
 
     if (out.items.len == 0) {
@@ -2299,39 +2679,37 @@ fn drawPrompt(win: vaxis.Window, p: theme.Palette, s: *State) void {
     widgets.fillBg(win, p.bg);
     widgets.hline(win, 0, p.border, p.bg);
 
-    const card_y: u16 = 1;
-    const show_context_row = (s.prompt_mode == .plan or s.attachments.items.len > 0 or s.overlay != null) and win.height >= 5;
-    const card_h: u16 = if (show_context_row) 4 else if (win.height >= 4) 3 else 2;
-    if (card_y + card_h > win.height) return;
+    const metrics = promptLayoutMetrics(
+        win.height,
+        wantsPromptContext(s),
+        promptLineCount(s),
+    ) orelse return;
     const card = win.child(.{
         .x_off = 4,
-        .y_off = @intCast(card_y),
+        .y_off = @intCast(metrics.card_y),
         .width = win.width -| 8,
-        .height = card_h,
+        .height = metrics.card_h,
     });
     const accent = promptAccent(p, s.prompt_mode);
     const border_fg = if (s.mode == .insert) accent else p.border;
     widgets.fillBg(card, p.surface);
     widgets.roundedBorder(card, border_fg, p.surface);
 
-    const inner_y: u16 = if (card_h > 2) 1 else 0;
-    const inner_h: u16 = if (card_h >= 4) 2 else 1;
     const inner = card.child(.{
         .x_off = 2,
-        .y_off = @intCast(inner_y),
+        .y_off = @intCast(metrics.inner_y),
         .width = card.width -| 4,
-        .height = inner_h,
+        .height = metrics.inner_h,
     });
-    const input_row: u16 = if (inner.height > 1) 1 else 0;
 
-    if (inner.height > 1) {
+    if (metrics.show_context_row) {
         drawPromptContextRow(inner, p, s, accent);
     }
 
     const prompt_glyph = [_]vaxis.Segment{
         .{ .text = "› ", .style = .{ .fg = accent, .bg = p.surface, .bold = true } },
     };
-    widgets.printLeft(inner, input_row, 0, &prompt_glyph);
+    widgets.printLeft(inner, metrics.input_row, 0, &prompt_glyph);
 
     const prompt_mode_label = switch (s.prompt_mode) {
         .build => " BUILD ",
@@ -2348,28 +2726,11 @@ fn drawPrompt(win: vaxis.Window, p: theme.Palette, s: *State) void {
         0;
     const input_win = inner.child(.{
         .x_off = 2,
-        .y_off = @intCast(input_row),
+        .y_off = @intCast(metrics.input_row),
         .width = inner.width -| (2 + actions_w),
-        .height = 1,
+        .height = metrics.input_h,
     });
-    if (s.mode == .insert) {
-        s.prompt.drawWithStyle(input_win, .{ .fg = p.text, .bg = p.surface });
-    } else {
-        const first = s.prompt.buf.firstHalf();
-        const second = s.prompt.buf.secondHalf();
-        if (first.len == 0 and second.len == 0) {
-            const ph = [_]vaxis.Segment{
-                .{ .text = "Press i to type…", .style = .{ .fg = p.label, .bg = p.surface } },
-            };
-            widgets.printLeft(input_win, 0, 0, &ph);
-        } else {
-            const seg = [_]vaxis.Segment{
-                .{ .text = first, .style = .{ .fg = p.text, .bg = p.surface } },
-                .{ .text = second, .style = .{ .fg = p.text, .bg = p.surface } },
-            };
-            widgets.printLeft(input_win, 0, 0, &seg);
-        }
-    }
+    drawPromptInput(input_win, s, p);
 
     if (actions_w > 0) {
         const action_x = inner.width - actions_w;
@@ -2392,10 +2753,10 @@ fn drawPrompt(win: vaxis.Window, p: theme.Palette, s: *State) void {
             .{ .text = "  ", .style = .{ .bg = p.surface } },
             .{ .text = run_label, .style = run_style },
         };
-        widgets.printLeft(inner, input_row, action_x, &actions);
+        widgets.printLeft(inner, metrics.input_row, action_x, &actions);
     }
 
-    if (card_y + card_h < win.height) {
+    if (metrics.card_y + metrics.card_h < win.height) {
         const hint_badge_bg = if (s.prompt_mode == .plan) accent else p.surface_select;
         switch (s.prompt_mode) {
             .build => {
@@ -2404,10 +2765,14 @@ fn drawPrompt(win: vaxis.Window, p: theme.Palette, s: *State) void {
                     .{ .text = " commands ", .style = .{ .fg = p.dim, .bg = p.bg } },
                     .{ .text = "·", .style = .{ .fg = p.border, .bg = p.bg } },
                     .{ .text = " ", .style = .{ .bg = p.bg } },
-                    .{ .text = "[⇧Tab]", .style = .{ .fg = p.text, .bg = hint_badge_bg, .bold = true } },
-                    .{ .text = " plan", .style = .{ .fg = p.dim, .bg = p.bg } },
+                    .{ .text = "[/plan]", .style = .{ .fg = p.text, .bg = hint_badge_bg, .bold = true } },
+                    .{ .text = " app plan", .style = .{ .fg = p.dim, .bg = p.bg } },
+                    .{ .text = "·", .style = .{ .fg = p.border, .bg = p.bg } },
+                    .{ .text = " ", .style = .{ .bg = p.bg } },
+                    .{ .text = "[⇧Tab]", .style = .{ .fg = p.text, .bg = p.surface_select, .bold = true } },
+                    .{ .text = " plan mode", .style = .{ .fg = p.dim, .bg = p.bg } },
                 };
-                widgets.printLeft(win, card_y + card_h, 4, &hints);
+                widgets.printLeft(win, metrics.card_y + metrics.card_h, 4, &hints);
             },
             .plan => {
                 const hints = [_]vaxis.Segment{
@@ -2422,10 +2787,58 @@ fn drawPrompt(win: vaxis.Window, p: theme.Palette, s: *State) void {
                     .{ .text = "[⇧Tab]", .style = .{ .fg = p.text, .bg = p.surface_select, .bold = true } },
                     .{ .text = " build", .style = .{ .fg = p.dim, .bg = p.bg } },
                 };
-                widgets.printLeft(win, card_y + card_h, 4, &hints);
+                widgets.printLeft(win, metrics.card_y + metrics.card_h, 4, &hints);
             },
         }
     }
+}
+
+const PromptLayoutMetrics = struct {
+    card_y: u16,
+    card_h: u16,
+    inner_y: u16,
+    inner_h: u16,
+    input_row: u16,
+    input_h: u16,
+    show_context_row: bool,
+};
+
+fn promptLayoutMetrics(
+    win_height: u16,
+    wants_context: bool,
+    requested_input_rows: u16,
+) ?PromptLayoutMetrics {
+    const card_y: u16 = 1;
+    const remaining_h: u16 = win_height -| card_y;
+    if (remaining_h < 2) return null;
+
+    const max_inner_h: u16 = remaining_h - 2;
+    const show_context_row = wants_context and remaining_h >= 4;
+    const context_rows: u16 = if (show_context_row) 1 else 0;
+    // Preserve the original padding row between context chips and input when
+    // there's room and the input is a single line.
+    const top_pad: u16 = if (show_context_row and requested_input_rows <= 1 and remaining_h >= 5) 1 else 0;
+    const want_inner_h: u16 = context_rows + top_pad + @max(requested_input_rows, 1);
+    const inner_h: u16 = @min(want_inner_h, max_inner_h);
+    if (inner_h == 0) return null;
+    const input_h: u16 = inner_h -| (context_rows + top_pad);
+    if (input_h == 0) return null;
+    const card_h: u16 = 2 + inner_h;
+    if (card_y + card_h > win_height) return null;
+
+    return .{
+        .card_y = card_y,
+        .card_h = card_h,
+        .inner_y = 1,
+        .inner_h = inner_h,
+        .input_row = context_rows + top_pad,
+        .input_h = input_h,
+        .show_context_row = show_context_row,
+    };
+}
+
+fn wantsPromptContext(s: *const State) bool {
+    return s.prompt_mode == .plan or s.attachments.items.len > 0 or s.overlay != null;
 }
 
 fn promptAccent(p: theme.Palette, prompt_mode: PromptMode) theme.Color {
@@ -2435,6 +2848,89 @@ fn promptAccent(p: theme.Palette, prompt_mode: PromptMode) theme.Color {
     };
 }
 
+fn drawPromptInput(win: vaxis.Window, s: *State, p: theme.Palette) void {
+    if (win.width == 0 or win.height == 0) return;
+    const first = s.prompt.buf.firstHalf();
+    const second = s.prompt.buf.secondHalf();
+
+    if (first.len == 0 and second.len == 0) {
+        if (s.mode == .insert) {
+            win.showCursor(0, 0);
+        } else {
+            const ph = [_]vaxis.Segment{
+                .{ .text = "Press i to type…", .style = .{ .fg = p.label, .bg = p.surface } },
+            };
+            widgets.printLeft(win, 0, 0, &ph);
+        }
+        return;
+    }
+
+    const style = vaxis.Cell.Style{ .fg = p.text, .bg = p.surface };
+    const total_rows = promptLineCount(s);
+    const cursor_row_full = promptCursorRow(s);
+    // Keep the cursor visible by shifting the rendered range when the prompt
+    // has more lines than we can display.
+    const scroll_offset: u16 = if (total_rows > win.height)
+        @min(cursor_row_full -| (win.height - 1), total_rows - win.height)
+    else
+        0;
+
+    var render_row: i32 = -@as(i32, @intCast(scroll_offset));
+    var col: u16 = 0;
+    var cursor_render_row: u16 = 0;
+    var cursor_col: u16 = 0;
+
+    renderPromptHalf(win, first, style, &render_row, &col, scroll_offset);
+    cursor_render_row = @intCast(@max(render_row, 0));
+    cursor_col = col;
+    renderPromptHalf(win, second, style, &render_row, &col, scroll_offset);
+
+    if (s.mode == .insert and cursor_render_row < win.height) {
+        const safe_col: u16 = @min(cursor_col, win.width -| 1);
+        win.showCursor(safe_col, cursor_render_row);
+    }
+}
+
+fn renderPromptHalf(
+    win: vaxis.Window,
+    slice: []const u8,
+    style: vaxis.Cell.Style,
+    render_row: *i32,
+    col: *u16,
+    scroll_offset: u16,
+) void {
+    _ = scroll_offset;
+    var iter = vaxis.unicode.graphemeIterator(slice);
+    while (iter.next()) |g| {
+        const b = g.bytes(slice);
+        if (b.len == 1 and (b[0] == '\n' or b[0] == '\r')) {
+            render_row.* += 1;
+            col.* = 0;
+            continue;
+        }
+        if (render_row.* < 0) continue;
+        const row_u: u16 = @intCast(render_row.*);
+        if (row_u >= win.height) continue;
+        const w: u16 = vaxis.gwidth.gwidth(b, .unicode);
+        if (col.* + w > win.width) {
+            if (col.* < win.width) {
+                win.writeCell(win.width - 1, row_u, .{
+                    .char = .{ .grapheme = "…", .width = 1 },
+                    .style = style,
+                });
+            }
+            col.* = win.width; // mark line as overflowed
+            continue;
+        }
+        if (w == 0) continue;
+        win.writeCell(col.*, row_u, .{
+            .char = .{ .grapheme = b, .width = @intCast(w) },
+            .style = style,
+        });
+        col.* += w;
+    }
+}
+
 fn drawPromptContextRow(inner: vaxis.Window, p: theme.Palette, s: *const State, accent: theme.Color) void {
     if (inner.height < 2) return;
     const row: u16 = 0;
@@ -2442,15 +2938,16 @@ fn drawPromptContextRow(inner: vaxis.Window, p: theme.Palette, s: *const State, 
         switch (s.prompt_mode) {
             .build => {
                 const empty = [_]vaxis.Segment{
-                    .{ .text = "No attached context", .style = .{ .fg = p.label, .bg = p.surface } },
+                    .{ .text = "Drop screenshots or paste image paths to attach", .style = .{ .fg = p.label, .bg = p.surface } },
                 };
                 widgets.printLeft(inner, row, 0, &empty);
             },
             .plan => {
                 const empty = [_]vaxis.Segment{
-                    .{ .text = "Plan context:", .style = .{ .fg = accent, .bg = p.surface, .bold = true } },
+                    .{ .text = "App plan context:", .style = .{ .fg = accent, .bg = p.surface, .bold = true } },
                     .{ .text = "  @ session  ", .style = .{ .fg = p.dim, .bg = p.surface } },
-                    .{ .text = "# file", .style = .{ .fg = p.dim, .bg = p.surface } },
+                    .{ .text = "# file  ", .style = .{ .fg = p.dim, .bg = p.surface } },
+                    .{ .text = "drop image", .style = .{ .fg = p.dim, .bg = p.surface } },
                 };
                 widgets.printLeft(inner, row, 0, &empty);
             },
@@ -2460,17 +2957,114 @@ fn drawPromptContextRow(inner: vaxis.Window, p: theme.Palette, s: *const State, 
 
     var x: u16 = 0;
     for (s.attachments.items) |attachment| {
-        const label = attachment.label();
+        const label = attachmentChipLabel(attachment);
         const chip_w: u16 = @intCast(@min(label.len + 2, std.math.maxInt(u16)));
         if (x + chip_w >= inner.width) break;
+        const chip_bg = attachmentChipColor(p, accent, attachment);
+        const chip_fg = switch (attachment) {
+            .image => p.text,
+            else => p.bg,
+        };
         const seg = [_]vaxis.Segment{
-            .{ .text = " ", .style = .{ .bg = accent } },
-            .{ .text = label, .style = .{ .fg = p.bg, .bg = accent, .bold = true } },
-            .{ .text = " ", .style = .{ .bg = accent } },
+            .{ .text = " ", .style = .{ .bg = chip_bg } },
+            .{ .text = label, .style = .{ .fg = chip_fg, .bg = chip_bg, .bold = true } },
+            .{ .text = " ", .style = .{ .bg = chip_bg } },
         };
         widgets.printLeft(inner, row, x, &seg);
         x +|= chip_w + 1;
         if (x >= inner.width) break;
+    }
+}
+
+fn attachmentChipColor(p: theme.Palette, accent: theme.Color, attachment: Attachment) theme.Color {
+    return switch (attachment) {
+        .image => p.accent_purple,
+        else => accent,
+    };
+}
+
+fn attachmentChipLabel(attachment: Attachment) []const u8 {
+    return switch (attachment) {
+        .image => |image| imageDisplayLabel(image),
+        else => attachment.label(),
+    };
+}
+
+fn imageDisplayLabel(image: ImageAttachment) []const u8 {
+    const base = std.fs.path.basename(image.label);
+    if (base.len > 0 and !std.mem.eql(u8, base, ".")) return base;
+    return std.fs.path.basename(image.absolute_path);
+}
+
+fn timelineAttachmentLabel(attachment: state.LogAttachment) []const u8 {
+    return attachment.label;
+}
+
+fn timelineAttachmentColor(p: theme.Palette, attachment: state.LogAttachment) theme.Color {
+    return switch (attachment.kind) {
+        .image => p.accent_purple,
+        else => p.warn,
+    };
+}
+
+fn timelineAttachmentChipFg(p: theme.Palette, attachment: state.LogAttachment) theme.Color {
+    return switch (attachment.kind) {
+        .image => p.text,
+        else => p.bg,
+    };
+}
+
+fn measureTimelineAttachmentRows(attachments: []const state.LogAttachment, width: u16) u16 {
+    if (attachments.len == 0 or width == 0) return 0;
+
+    var rows: u16 = 1;
+    var x: u16 = 0;
+    for (attachments) |attachment| {
+        const label = timelineAttachmentLabel(attachment);
+        const chip_w: u16 = @intCast(@min(label.len + 2, std.math.maxInt(u16)));
+        if (chip_w >= width) return rows;
+        if (x > 0 and x + chip_w >= width) {
+            rows +|= 1;
+            x = 0;
+        }
+        x +|= chip_w + 1;
+    }
+    return rows;
+}
+
+fn drawTimelineAttachmentRows(
+    win: vaxis.Window,
+    p: theme.Palette,
+    attachments: []const state.LogAttachment,
+    clip_top: u16,
+) void {
+    if (win.width == 0 or win.height == 0 or attachments.len == 0) return;
+
+    var logical_row: u16 = 0;
+    var x: u16 = 0;
+    for (attachments) |attachment| {
+        const label = timelineAttachmentLabel(attachment);
+        const chip_w: u16 = @intCast(@min(label.len + 2, std.math.maxInt(u16)));
+        if (chip_w >= win.width) break;
+        if (x > 0 and x + chip_w >= win.width) {
+            logical_row +|= 1;
+            x = 0;
+        }
+
+        if (logical_row >= clip_top) {
+            const draw_row = logical_row - clip_top;
+            if (draw_row >= win.height) break;
+            const chip_bg = timelineAttachmentColor(p, attachment);
+            const chip_fg = timelineAttachmentChipFg(p, attachment);
+            const seg = [_]vaxis.Segment{
+                .{ .text = " ", .style = .{ .bg = chip_bg } },
+                .{ .text = label, .style = .{ .fg = chip_fg, .bg = chip_bg, .bold = true } },
+                .{ .text = " ", .style = .{ .bg = chip_bg } },
+            };
+            widgets.printLeft(win, draw_row, x, &seg);
+        }
+
+        x +|= chip_w + 1;
     }
 }
 
@@ -2750,11 +3344,171 @@ fn attachmentsEqual(a0: Attachment, a1: Attachment) bool {
             .file => |right| std.mem.eql(u8, left.relative_path, right.relative_path),
             else => false,
         },
+        .image => |left| switch (a1) {
+            .image => |right| std.mem.eql(u8, left.absolute_path, right.absolute_path),
+            else => false,
+        },
         .session => |left| switch (a1) {
             .session => |right| std.mem.eql(u8, left.session_id, right.session_id),
             else => false,
         },
     };
+}
+
+const ParsedImageDraft = struct {
+    absolute_path: []const u8,
+    label: []const u8,
+    format: ImageFormat,
+    width: u32,
+    height: u32,
+    size_bytes: u64,
+};
+
+const ParsedImageSet = struct {
+    recognized: bool,
+    attachments: []const ParsedImageDraft,
+};
+
+fn parseDroppedImageAttachments(
+    a: std.mem.Allocator,
+    text: []const u8,
+    session: state.Session,
+    projects: []const state.Project,
+) !ParsedImageSet {
+    var items: std.ArrayList(ParsedImageDraft) = .empty;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return .{ .recognized = false, .attachments = &.{} };
+
+    const project_root = projectPathForSession(a, session, projects);
+    var lines = std.mem.splitScalar(u8, trimmed, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r\n");
+        if (line.len == 0) continue;
+        const normalized = try normalizeDroppedPath(a, line);
+        if (!isSupportedImagePath(normalized)) return .{ .recognized = false, .attachments = &.{} };
+
+        const full_path = try canonicalizeDroppedPath(a, normalized);
+        const info = readImageAttachmentInfo(a, full_path) catch return .{ .recognized = false, .attachments = &.{} };
+        const label = if (project_root) |root|
+            try imageLabelForProject(a, root, full_path)
+        else
+            try a.dupe(u8, std.fs.path.basename(full_path));
+        try items.append(a, .{
+            .absolute_path = full_path,
+            .label = label,
+            .format = info.format,
+            .width = info.width,
+            .height = info.height,
+            .size_bytes = info.size_bytes,
+        });
+    }
+
+    if (items.items.len == 0) return .{ .recognized = false, .attachments = &.{} };
+    return .{ .recognized = true, .attachments = try items.toOwnedSlice(a) };
+}
+
+fn normalizeDroppedPath(a: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len >= 2) {
+        const first = trimmed[0];
+        const last = trimmed[trimmed.len - 1];
+        if ((first == '"' and last == '"') or (first == '\'' and last == '\'')) {
+            trimmed = trimmed[1 .. trimmed.len - 1];
+        }
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < trimmed.len) : (i += 1) {
+        if (trimmed[i] == '\\' and i + 1 < trimmed.len) {
+            i += 1;
+            try out.append(a, trimmed[i]);
+            continue;
+        }
+        try out.append(a, trimmed[i]);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn canonicalizeDroppedPath(a: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) return try std.fs.realpathAlloc(a, path);
+    const cwd = try std.process.getCwdAlloc(a);
+    defer a.free(cwd);
+    const joined = try std.fs.path.join(a, &.{ cwd, path });
+    return std.fs.realpathAlloc(a, joined);
+}
+
+fn isSupportedImagePath(path: []const u8) bool {
+    return detectImageFormat(path) != null;
+}
+
+fn detectImageFormat(path: []const u8) ?ImageFormat {
+    const ext = std.fs.path.extension(path);
+    if (ext.len <= 1) return null;
+    const suffix = ext[1..];
+    if (std.ascii.eqlIgnoreCase(suffix, "png")) return .png;
+    if (std.ascii.eqlIgnoreCase(suffix, "jpg")) return .jpg;
+    if (std.ascii.eqlIgnoreCase(suffix, "jpeg")) return .jpeg;
+    if (std.ascii.eqlIgnoreCase(suffix, "webp")) return .webp;
+    if (std.ascii.eqlIgnoreCase(suffix, "gif")) return .gif;
+    return null;
+}
+
+fn imageLabelForProject(a: std.mem.Allocator, root: []const u8, full_path: []const u8) ![]u8 {
+    const rel = try std.fs.path.relative(a, root, full_path);
+    if (!std.mem.startsWith(u8, rel, "..")) return rel;
+    return try a.dupe(u8, std.fs.path.basename(full_path));
+}
+
+const ImageAttachmentInfo = struct {
+    format: ImageFormat,
+    width: u32,
+    height: u32,
+    size_bytes: u64,
+};
+
+fn readImageAttachmentInfo(a: std.mem.Allocator, full_path: []const u8) !ImageAttachmentInfo {
+    var file = try std.fs.openFileAbsolute(full_path, .{});
+    defer file.close();
+    const stat = try file.stat();
+    var width: u32 = 0;
+    var height: u32 = 0;
+
+    var read_buffer: [1024 * 1024]u8 = undefined;
+    if (zigimg.Image.fromFilePath(a, full_path, &read_buffer)) |img_loaded| {
+        var img = img_loaded;
+        defer img.deinit(a);
+        width = @intCast(@min(img.width, std.math.maxInt(u32)));
+        height = @intCast(@min(img.height, std.math.maxInt(u32)));
+    } else |_| {}
+
+    return .{
+        .format = detectImageFormat(full_path) orelse return error.UnsupportedImageFormat,
+        .width = width,
+        .height = height,
+        .size_bytes = stat.size,
+    };
+}
+
+fn imageFormatLabel(format: ImageFormat) []const u8 {
+    return switch (format) {
+        .png => "PNG",
+        .jpg => "JPG",
+        .jpeg => "JPEG",
+        .webp => "WEBP",
+        .gif => "GIF",
+    };
+}
+
+fn formatBytesBuf(buf: []u8, bytes: u64) ![]const u8 {
+    const units = [_][]const u8{ "B", "KB", "MB", "GB" };
+    var value = @as(f64, @floatFromInt(bytes));
+    var idx: usize = 0;
+    while (value >= 1024.0 and idx + 1 < units.len) : (idx += 1) {
+        value /= 1024.0;
+    }
+    if (idx == 0) return try std.fmt.bufPrint(buf, "{d}{s}", .{ bytes, units[idx] });
+    return try std.fmt.bufPrint(buf, "{d:.1}{s}", .{ value, units[idx] });
 }
 
 pub fn takeSubmission(
@@ -2763,16 +3517,90 @@ pub fn takeSubmission(
     sp: state.StateProvider,
     session: state.Session,
     projects: []const state.Project,
-) ![]const u8 {
-    const raw = try takePrompt(s);
-    defer a.free(raw);
-    const out = switch (s.prompt_mode) {
-        .build => try a.dupe(u8, raw),
-        .plan => try composePlanningPrompt(a, s, sp, session, projects, raw),
+) !Submission {
+    var raw_prompt: ?[]const u8 = try takePrompt(s);
+    errdefer if (raw_prompt) |prompt| a.free(prompt);
+
+    const plan_body = runner.planCommandBody(raw_prompt.?);
+    const app_plan = plan_body != null;
+    const display_prompt = if (plan_body) |body| blk: {
+        const owned = try a.dupe(u8, body);
+        a.free(raw_prompt.?);
+        raw_prompt = null;
+        break :blk owned;
+    } else blk: {
+        const owned = raw_prompt.?;
+        raw_prompt = null;
+        break :blk owned;
     };
+    errdefer a.free(display_prompt);
+
+    const attachments = try summarizeLogAttachments(a, s.attachments.items);
+    errdefer {
+        for (attachments) |*attachment| attachment.deinit(a);
+        a.free(attachments);
+    }
+    const backend_prompt = if (s.prompt_mode == .plan or app_plan)
+        try composePlanningPrompt(a, s, sp, session, projects, display_prompt)
+    else
+        try composeBuildPrompt(a, s, sp, session, projects, display_prompt);
     s.clearAttachments();
     s.clearPromptOverlay();
+    return .{
+        .backend_prompt = backend_prompt,
+        .display_prompt = display_prompt,
+        .attachments = attachments,
+    };
+}
+
+fn summarizeLogAttachments(a: std.mem.Allocator, attachments: []const Attachment) ![]state.LogAttachment {
+    const out = try a.alloc(state.LogAttachment, attachments.len);
+    var written: usize = 0;
+    errdefer {
+        for (out[0..written]) |*attachment| attachment.deinit(a);
+        a.free(out);
+    }
+
+    for (attachments, 0..) |attachment, idx| {
+        const label = switch (attachment) {
+            .image => |image| imageDisplayLabel(image),
+            else => attachment.label(),
+        };
+        out[idx] = .{
+            .kind = switch (attachment) {
+                .file => .file,
+                .image => .image,
+                .session => .session,
+            },
+            .label = try a.dupe(u8, label),
+        };
+        written = idx + 1;
+    }
     return out;
+}
+
+fn composeBuildPrompt(
+    a: std.mem.Allocator,
+    s: *const State,
+    sp: state.StateProvider,
+    session: state.Session,
+    projects: []const state.Project,
+    raw: []const u8,
+) ![]const u8 {
+    if (s.attachments.items.len == 0) return try a.dupe(u8, raw);
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "Attached context:\n");
+    for (s.attachments.items) |attachment| {
+        switch (attachment) {
+            .file => |file| try appendFileAttachmentContext(a, &out, session, projects, file),
+            .image => |image| try appendImageAttachmentContext(a, &out, image),
+            .session => |sess| try appendSessionAttachmentContext(a, &out, sp, sess),
+        }
+    }
+    try out.appendSlice(a, "\nUser request:\n");
+    try out.appendSlice(a, raw);
+    return out.toOwnedSlice(a);
 }
 
 fn composePlanningPrompt(
@@ -2784,18 +3612,14 @@ fn composePlanningPrompt(
     raw: []const u8,
 ) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(a,
-        \\You are in planning mode.
-        \\Do not implement, mutate files, or execute the plan.
-        \\Produce a decision-complete implementation plan with explicit steps, edge cases, and tests.
-        \\
-    );
+    try runner.appendPlanningInstructions(a, &out);
 
     if (s.attachments.items.len > 0) {
         try out.appendSlice(a, "\nAttached context:\n");
         for (s.attachments.items) |attachment| {
             switch (attachment) {
                 .file => |file| try appendFileAttachmentContext(a, &out, session, projects, file),
+                .image => |image| try appendImageAttachmentContext(a, &out, image),
                 .session => |sess| try appendSessionAttachmentContext(a, &out, sp, sess),
             }
         }
@@ -2833,6 +3657,31 @@ fn appendFileAttachmentContext(
     try out.appendSlice(a, contents.text);
     if (contents.truncated) try out.appendSlice(a, "\n[truncated]");
     try out.appendSlice(a, "\n```\n");
+}
+
+fn appendImageAttachmentContext(
+    a: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    image: ImageAttachment,
+) !void {
+    var size_buf: [32]u8 = undefined;
+    const size = try formatBytesBuf(&size_buf, image.size_bytes);
+    var dims_buf: [48]u8 = undefined;
+    const dims = if (image.width > 0 and image.height > 0)
+        try std.fmt.bufPrint(&dims_buf, "{d}x{d}", .{ image.width, image.height })
+    else
+        "unknown";
+    try out.appendSlice(a, "\n[Image] ");
+    try out.appendSlice(a, image.label);
+    try out.appendSlice(a, "\npath: ");
+    try out.appendSlice(a, image.absolute_path);
+    try out.appendSlice(a, "\nformat: ");
+    try out.appendSlice(a, imageFormatLabel(image.format));
+    try out.appendSlice(a, "\nsize: ");
+    try out.appendSlice(a, dims);
+    try out.appendSlice(a, "\nbytes: ");
+    try out.appendSlice(a, size);
+    try out.appendSlice(a, "\n");
 }
 
 fn appendSessionAttachmentContext(
@@ -2976,6 +3825,101 @@ test "prompt focus uses ctrl-u and ctrl-d for timeline scrolling" {
     const got = try takePrompt(&s);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("ud", got);
+}
+
+test "insert mode ctrl-j inserts prompt newline" {
+    var cfg = try testConfig();
+    defer cfg.deinit();
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try typeAscii(&s, &cfg, "first");
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'j', .mods = .{ .ctrl = true } }, &cfg));
+    try typeAscii(&s, &cfg, "second");
+
+    const got = try takePrompt(&s);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("first\nsecond", got);
+    try std.testing.expectEqual(Focus.prompt, s.focus);
+    try std.testing.expectEqual(Mode.insert, s.mode);
+}
+
+test "insert mode ctrl-shift-J (uppercase encoding) also inserts prompt newline" {
+    var cfg = try testConfig();
+    defer cfg.deinit();
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try typeAscii(&s, &cfg, "first");
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'J', .mods = .{ .ctrl = true, .shift = true } }, &cfg));
+    try typeAscii(&s, &cfg, "second");
+
+    const got = try takePrompt(&s);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("first\nsecond", got);
+}
+
+test "insert mode normalizes carriage-return newline text" {
+    var cfg = try testConfig();
+    defer cfg.deinit();
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try typeAscii(&s, &cfg, "first");
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{
+        .codepoint = 0,
+        .text = "\r",
+        .mods = .{ .ctrl = true },
+    }, &cfg));
+    try typeAscii(&s, &cfg, "second");
+
+    const got = try takePrompt(&s);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("first\nsecond", got);
+}
+
+test "prompt line count tracks embedded newlines" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try std.testing.expectEqual(@as(u16, 1), promptLineCount(&s));
+    try s.prompt.insertSliceAtCursor("alpha\nbeta\ngamma");
+    try std.testing.expectEqual(@as(u16, 3), promptLineCount(&s));
+    try std.testing.expectEqual(@as(u16, 2), promptCursorRow(&s));
+    try std.testing.expectEqual(@as(u16, 5), promptCursorDisplayCol(&s));
+}
+
+test "up/down arrows move the prompt cursor between lines" {
+    var cfg = try testConfig();
+    defer cfg.deinit();
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try typeAscii(&s, &cfg, "alpha");
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'j', .mods = .{ .ctrl = true, .shift = true } }, &cfg));
+    try typeAscii(&s, &cfg, "beta");
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'j', .mods = .{ .ctrl = true, .shift = true } }, &cfg));
+    try typeAscii(&s, &cfg, "gamma");
+    // Cursor should now be on row 2, col 5.
+    try std.testing.expectEqual(@as(u16, 2), promptCursorRow(&s));
+    try std.testing.expectEqual(@as(u16, 5), promptCursorDisplayCol(&s));
+
+    // Up once: row 1, col preserved (clamped to "beta".len = 4).
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.up }, &cfg));
+    try std.testing.expectEqual(@as(u16, 1), promptCursorRow(&s));
+    try std.testing.expectEqual(@as(u16, 4), promptCursorDisplayCol(&s));
+
+    // Up again: row 0, col 4.
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.up }, &cfg));
+    try std.testing.expectEqual(@as(u16, 0), promptCursorRow(&s));
+
+    // Up on first line is a no-op.
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.up }, &cfg));
+    try std.testing.expectEqual(@as(u16, 0), promptCursorRow(&s));
+
+    // Down brings us back to row 1.
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.down }, &cfg));
+    try std.testing.expectEqual(@as(u16, 1), promptCursorRow(&s));
 }
 
 test "insert mode shift-tab toggles prompt mode without clearing prompt" {
@@ -3223,7 +4167,7 @@ test "session sidebar focus navigates rows and activates selection" {
 }
 
 test "session layout keeps prompt inside main pane on wide screens" {
-    const layout = computeSessionLayout(180, 48, true);
+    const layout = computeSessionLayout(180, 48, true, false, 1);
     try std.testing.expectEqual(@as(u16, 40), layout.sidebar_w);
     try std.testing.expectEqual(@as(u16, 42), layout.inspector_w);
     try std.testing.expect(layout.main_x >= layout.sidebar_w);
@@ -3234,10 +4178,40 @@ test "session layout keeps prompt inside main pane on wide screens" {
 }
 
 test "session layout collapses inspector on narrow screens" {
-    const layout = computeSessionLayout(100, 36, true);
+    const layout = computeSessionLayout(100, 36, true, false, 1);
     try std.testing.expectEqual(@as(u16, 0), layout.inspector_w);
     try std.testing.expect(layout.main_w > 0);
     try std.testing.expectEqual(layout.sidebar_w, layout.main_x);
+}
+
+test "session layout grows prompt when context row needs padding" {
+    const compact = computeSessionLayout(180, 48, true, false, 1);
+    const padded = computeSessionLayout(180, 48, true, true, 1);
+    try std.testing.expectEqual(@as(u16, compact.prompt_h + 1), padded.prompt_h);
+}
+
+test "session layout grows prompt when multiple input lines are present" {
+    const single = computeSessionLayout(180, 48, true, false, 1);
+    const triple = computeSessionLayout(180, 48, true, false, 3);
+    try std.testing.expectEqual(@as(u16, single.prompt_h + 2), triple.prompt_h);
+    try std.testing.expect(triple.prompt_h <= 48 / 2);
+}
+
+test "prompt layout metrics add blank row between chips and input when space allows" {
+    const metrics = promptLayoutMetrics(6, true, 1).?;
+    try std.testing.expect(metrics.show_context_row);
+    try std.testing.expectEqual(@as(u16, 5), metrics.card_h);
+    try std.testing.expectEqual(@as(u16, 3), metrics.inner_h);
+    try std.testing.expectEqual(@as(u16, 2), metrics.input_row);
+    try std.testing.expectEqual(@as(u16, 1), metrics.input_h);
+}
+
+test "prompt layout metrics grow input rows when multiline prompt needs them" {
+    const metrics = promptLayoutMetrics(8, false, 3).?;
+    try std.testing.expect(!metrics.show_context_row);
+    try std.testing.expectEqual(@as(u16, 3), metrics.input_h);
+    try std.testing.expectEqual(@as(u16, 5), metrics.card_h);
+    try std.testing.expectEqual(@as(u16, 0), metrics.input_row);
 }
 
 test "session sidebar rows include project groups and running sessions" {
@@ -3403,6 +4377,189 @@ test "sessionMatchesQuery follows visible sidebar content" {
     try std.testing.expect(try sessionMatchesQuery(a, session, project, "parser"));
     try std.testing.expect(try sessionMatchesQuery(a, session, project, "sqlite"));
     try std.testing.expect(!(try sessionMatchesQuery(a, session, project, "starting")));
+}
+
+test "normalizeDroppedPath handles quoted and escaped shell paths" {
+    const quoted = try normalizeDroppedPath(std.testing.allocator, "\"/tmp/Screen Shot 2026-04-22.png\"");
+    defer std.testing.allocator.free(quoted);
+    try std.testing.expectEqualStrings("/tmp/Screen Shot 2026-04-22.png", quoted);
+
+    const escaped = try normalizeDroppedPath(std.testing.allocator, "/tmp/Screen\\ Shot\\ 2026-04-22.png");
+    defer std.testing.allocator.free(escaped);
+    try std.testing.expectEqualStrings("/tmp/Screen Shot 2026-04-22.png", escaped);
+}
+
+test "handlePaste attaches dropped image paths instead of pasting raw text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const png_1x1_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+nXxQAAAAASUVORK5CYII=";
+    const decoder = std.base64.standard.Decoder;
+    const decoded_len = try decoder.calcSizeForSlice(png_1x1_b64);
+    const png_1x1 = try std.testing.allocator.alloc(u8, decoded_len);
+    defer std.testing.allocator.free(png_1x1);
+    try decoder.decode(png_1x1, png_1x1_b64);
+    try tmp.dir.writeFile(.{ .sub_path = "shot.png", .data = png_1x1 });
+
+    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(root);
+    const full_path = try std.fs.path.join(std.testing.allocator, &.{ root, "shot.png" });
+    defer std.testing.allocator.free(full_path);
+
+    var cfg = try testConfig();
+    defer cfg.deinit();
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try typeAscii(&s, &cfg, "inspect this");
+
+    const session = testSession("s1", root, "claude", .running);
+    const result = try handlePaste(std.testing.allocator, &s, full_path, session, &.{});
+    try std.testing.expectEqual(@as(usize, 1), result.attached_images);
+    try std.testing.expect(!result.inserted_text);
+    try std.testing.expectEqual(@as(usize, 1), s.attachments.items.len);
+    try std.testing.expect(s.attachments.items[0] == .image);
+
+    const prompt = try takePrompt(&s);
+    defer std.testing.allocator.free(prompt);
+    try std.testing.expectEqualStrings("inspect this", prompt);
+}
+
+test "image display labels use filename only" {
+    var absolute_path = "/tmp/screens/Screenshot 2026-04-23 at 08.42.58.png".*;
+    var label = "screens/Screenshot 2026-04-23 at 08.42.58.png".*;
+    const image: ImageAttachment = .{
+        .absolute_path = absolute_path[0..],
+        .label = label[0..],
+        .format = .png,
+        .width = 0,
+        .height = 0,
+        .size_bytes = 0,
+    };
+    try std.testing.expectEqualStrings("Screenshot 2026-04-23 at 08.42.58.png", imageDisplayLabel(image));
+}
+
+test "takeSubmission treats slash plan as universal app-level planning" {
+    const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-session-plan-command" });
+    defer std.testing.allocator.free(tmp_base);
+    std.fs.cwd().deleteTree(tmp_base) catch {};
+
+    var jp = try state.JsonProvider.init(std.testing.allocator, tmp_base);
+    defer jp.deinit();
+
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    try s.prompt.insertSliceAtCursor("/plan refactor auth");
+
+    var submission = try takeSubmission(std.testing.allocator, &s, jp.provider(), testSession("s1", "/tmp", "codex", .running), &.{});
+    defer submission.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("refactor auth", submission.display_prompt);
+    try std.testing.expect(std.mem.indexOf(u8, submission.backend_prompt, "universal for every agent backend") != null);
+    try std.testing.expect(std.mem.indexOf(u8, submission.backend_prompt, "agent-specific planning mode") != null);
+    try std.testing.expect(std.mem.indexOf(u8, submission.backend_prompt, "/plan refactor auth") == null);
+    try std.testing.expect(std.mem.indexOf(u8, submission.backend_prompt, "User request:\nrefactor auth") != null);
+}
+
+test "takeSubmission keeps display prompt clean while backend prompt includes image context" {
+    const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-session-submission" });
+    defer std.testing.allocator.free(tmp_base);
+    std.fs.cwd().deleteTree(tmp_base) catch {};
+
+    var jp = try state.JsonProvider.init(std.testing.allocator, tmp_base);
+    defer jp.deinit();
+
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    try s.prompt.insertSliceAtCursor("How many screenshots are there?");
+    _ = try appendAttachment(&s, .{ .image = .{
+        .absolute_path = try std.testing.allocator.dupe(u8, "/tmp/screens/Screenshot 2026-04-23 at 09.49.57.png"),
+        .label = try std.testing.allocator.dupe(u8, "tmp/screens/Screenshot 2026-04-23 at 09.49.57.png"),
+        .format = .png,
+        .width = 1298,
+        .height = 584,
+        .size_bytes = 67800,
+    } });
+
+    var submission = try takeSubmission(std.testing.allocator, &s, jp.provider(), testSession("s1", "/tmp", "claude", .running), &.{});
+    defer submission.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("How many screenshots are there?", submission.display_prompt);
+    try std.testing.expect(std.mem.indexOf(u8, submission.backend_prompt, "Attached context:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, submission.backend_prompt, "Screenshot 2026-04-23 at 09.49.57.png") != null);
+    try std.testing.expectEqual(@as(usize, 1), submission.attachments.len);
+    try std.testing.expectEqual(state.LogAttachmentKind.image, submission.attachments[0].kind);
+    try std.testing.expectEqualStrings("Screenshot 2026-04-23 at 09.49.57.png", submission.attachments[0].label);
+    try std.testing.expectEqual(@as(usize, 0), s.attachments.items.len);
+}
+
+test "timeline height grows for user attachment pills" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const plain: state.LogEntry = .{
+        .timestamp_ms = 0,
+        .kind = .user,
+        .content = "How many screenshots are there?",
+        .meta = "",
+    };
+    const with_attachments: state.LogEntry = .{
+        .timestamp_ms = 0,
+        .kind = .user,
+        .content = "How many screenshots are there?",
+        .meta = "",
+        .attachments = &[_]state.LogAttachment{
+            .{ .kind = .image, .label = "Screenshot 2026-04-23 at 09.49.34.png" },
+            .{ .kind = .image, .label = "Screenshot 2026-04-23 at 09.49.57.png" },
+        },
+    };
+
+    try std.testing.expect(try heightOf(a, with_attachments, 60) > try heightOf(a, plain, 60));
+}
+
+test "user timeline entries preserve literal multiline text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const entry: state.LogEntry = .{
+        .timestamp_ms = 0,
+        .kind = .user,
+        .content = "first\nsecond\nthird",
+        .meta = "",
+    };
+
+    try std.testing.expectEqual(@as(u16, 3), try entryLineCount(a, entry, 80));
+}
+
+test "handlePaste falls back to prompt insertion for non-image text" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    const session = testSession("s1", "/tmp", "claude", .running);
+    const result = try handlePaste(std.testing.allocator, &s, "plain pasted text", session, &.{});
+    try std.testing.expectEqual(@as(usize, 0), result.attached_images);
+    try std.testing.expect(result.inserted_text);
+
+    const prompt = try takePrompt(&s);
+    defer std.testing.allocator.free(prompt);
+    try std.testing.expectEqualStrings("plain pasted text", prompt);
+}
+
+test "handlePaste normalizes carriage return line endings in prompt text" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    const session = testSession("s1", "/tmp", "claude", .running);
+    const result = try handlePaste(std.testing.allocator, &s, "first\rsecond\r\nthird", session, &.{});
+    try std.testing.expectEqual(@as(usize, 0), result.attached_images);
+    try std.testing.expect(result.inserted_text);
+    try std.testing.expectEqual(@as(u16, 3), promptLineCount(&s));
+
+    const prompt = try takePrompt(&s);
+    defer std.testing.allocator.free(prompt);
+    try std.testing.expectEqualStrings("first\nsecond\nthird", prompt);
 }
 
 fn testProject(id: []const u8, name: []const u8, status: state.ProjectStatus) state.Project {

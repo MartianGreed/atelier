@@ -7,14 +7,55 @@
 const std = @import("std");
 const state = @import("../state.zig");
 
+pub const plan_command = "/plan";
+
+const planning_prompt_header =
+    \\Atelier planning request (universal for every agent backend).
+    \\Do not rely on any agent-specific planning mode or slash command.
+    \\Do not implement, mutate files, or execute the plan yet.
+    \\Produce a decision-complete implementation plan with:
+    \\- goal and scope
+    \\- proposed approach
+    \\- file-level changes
+    \\- edge cases and risks
+    \\- validation/tests
+    \\- open questions, if any
+    \\Wait for an explicit follow-up before starting implementation.
+    \\
+;
+
+/// Returns the body of an app-level `/plan` command, or null when `raw` is a
+/// normal prompt. This strips the command so backend CLIs never receive a
+/// native, agent-specific `/plan` command.
+pub fn planCommandBody(raw: []const u8) ?[]const u8 {
+    const trimmed_left = std.mem.trimLeft(u8, raw, " \t\r\n");
+    if (!std.mem.startsWith(u8, trimmed_left, plan_command)) return null;
+    if (trimmed_left.len > plan_command.len and !std.ascii.isWhitespace(trimmed_left[plan_command.len])) return null;
+    if (trimmed_left.len == plan_command.len) return "";
+    return std.mem.trim(u8, trimmed_left[plan_command.len..], " \t\r\n");
+}
+
+pub fn appendPlanningInstructions(a: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+    try out.appendSlice(a, planning_prompt_header);
+}
+
+pub fn composePlanningPrompt(a: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try appendPlanningInstructions(a, &out);
+    try out.appendSlice(a, "\nUser request:\n");
+    try out.appendSlice(a, raw);
+    return out.toOwnedSlice(a);
+}
+
 pub const Backend = struct {
     ptr: *anyopaque,
     vt: *const VTable,
 
     pub const VTable = struct {
-        /// Run a single turn: append a user log entry with `prompt`, drive
-        /// the agent, append each event from the agent. Implementations
-        /// typically spawn a worker thread so this returns quickly.
+        /// Run a single turn with the backend-ready prompt payload and drive
+        /// the agent. Callers own user-log rendering and append that entry
+        /// before dispatching here.
         runTurn: *const fn (*anyopaque, sp: state.StateProvider, session_id: []const u8, prompt: []const u8) anyerror!void,
         name: *const fn (*anyopaque) []const u8,
     };
@@ -27,6 +68,21 @@ pub const Backend = struct {
         return self.vt.name(self.ptr);
     }
 };
+
+pub fn appendUserTurn(
+    sp: state.StateProvider,
+    session_id: []const u8,
+    content: []const u8,
+    attachments: []const state.LogAttachment,
+) !void {
+    try sp.appendLog(session_id, .{
+        .timestamp_ms = std.time.milliTimestamp(),
+        .kind = .user,
+        .content = content,
+        .meta = "",
+        .attachments = attachments,
+    });
+}
 
 /// Append a log entry to a session. Convenience used by adapter threads
 /// so the spawning logic stays readable.
@@ -45,4 +101,22 @@ pub fn appendAgentLine(
     }) catch |err| {
         std.log.warn("agent: appendLog failed: {s}", .{@errorName(err)});
     };
+}
+
+// ─── tests ────────────────────────────────────────────────────────────────
+
+test "plan command detection strips only app-level slash command" {
+    try std.testing.expectEqualStrings("refactor auth", planCommandBody("/plan refactor auth").?);
+    try std.testing.expectEqualStrings("refactor auth", planCommandBody("  /plan\nrefactor auth  ").?);
+    try std.testing.expectEqualStrings("", planCommandBody("/plan").?);
+    try std.testing.expect(planCommandBody("/planning refactor auth") == null);
+    try std.testing.expect(planCommandBody("please /plan this") == null);
+}
+
+test "compose planning prompt uses universal atelier instructions" {
+    const prompt = try composePlanningPrompt(std.testing.allocator, "refactor auth");
+    defer std.testing.allocator.free(prompt);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "universal for every agent backend") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "Do not rely on any agent-specific planning mode") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "User request:\nrefactor auth") != null);
 }

@@ -74,10 +74,24 @@ pub const Defaults = struct {
     user: UserInfo = .{},
 };
 
+pub const AgentRuntime = struct {
+    bin: []const u8,
+    args: []const []const u8 = &.{},
+};
+
+pub const Agents = struct {
+    default: []const u8 = "claude",
+    claude: AgentRuntime = .{ .bin = "claude" },
+    codex: AgentRuntime = .{ .bin = "codex" },
+    opencode: AgentRuntime = .{ .bin = "opencode" },
+    pi: AgentRuntime = .{ .bin = "pi" },
+};
+
 pub const Config = struct {
     arena: std.heap.ArenaAllocator,
     defaults: Defaults,
     terminal: Terminal,
+    agents: Agents,
     global: []Binding,
     dashboard: []Binding,
     new_session: []Binding,
@@ -192,6 +206,7 @@ pub fn parse(gpa: std.mem.Allocator, source: []const u8) !Config {
         .arena = std.heap.ArenaAllocator.init(gpa),
         .defaults = .{},
         .terminal = .{},
+        .agents = .{},
         .global = &.{},
         .dashboard = &.{},
         .new_session = &.{},
@@ -217,6 +232,7 @@ pub fn parse(gpa: std.mem.Allocator, source: []const u8) !Config {
 
     if (root_map.get("defaults")) |v| try applyDefaults(a, &cfg.defaults, v);
     if (root_map.get("terminal")) |v| try applyTerminal(&cfg.terminal, v);
+    if (root_map.get("agents")) |v| try applyAgents(a, &cfg.agents, v);
 
     if (root_map.get("keymap")) |km_v| {
         const km = km_v.asMap() orelse return cfg;
@@ -265,6 +281,54 @@ fn applyTerminal(t: *Terminal, v: yaml.Yaml.Value) !void {
     if (m.get("fps")) |x| if (x.asScalar()) |s| {
         t.fps = std.fmt.parseInt(u16, s, 10) catch t.fps;
     };
+}
+
+fn applyAgents(a: std.mem.Allocator, agents: *Agents, v: yaml.Yaml.Value) !void {
+    const m = v.asMap() orelse return;
+    if (m.get("default")) |x| if (x.asScalar()) |s| {
+        agents.default = try a.dupe(u8, s);
+    };
+    if (m.get("claude")) |x| try applyAgentRuntime(a, &agents.claude, x);
+    if (m.get("codex")) |x| try applyAgentRuntime(a, &agents.codex, x);
+    if (m.get("opencode")) |x| try applyAgentRuntime(a, &agents.opencode, x);
+    if (m.get("pi")) |x| try applyAgentRuntime(a, &agents.pi, x);
+}
+
+fn applyAgentRuntime(a: std.mem.Allocator, runtime: *AgentRuntime, v: yaml.Yaml.Value) !void {
+    if (v.asScalar()) |s| {
+        runtime.bin = try a.dupe(u8, s);
+        return;
+    }
+    const m = v.asMap() orelse return;
+    if (m.get("bin")) |x| if (x.asScalar()) |s| {
+        runtime.bin = try a.dupe(u8, s);
+    };
+    if (m.get("args")) |x| runtime.args = try parseStringList(a, x);
+}
+
+fn parseStringList(a: std.mem.Allocator, v: yaml.Yaml.Value) ![]const []const u8 {
+    if (v.asScalar()) |s| {
+        const out = try a.alloc([]const u8, 1);
+        out[0] = try a.dupe(u8, s);
+        return out;
+    }
+    switch (v) {
+        .list => |list| {
+            const out = try a.alloc([]const u8, list.len);
+            var written: usize = 0;
+            errdefer {
+                for (out[0..written]) |item| a.free(item);
+                a.free(out);
+            }
+            for (list, 0..) |item, idx| {
+                const scalar = item.asScalar() orelse return error.InvalidKeyBinding;
+                out[idx] = try a.dupe(u8, scalar);
+                written = idx + 1;
+            }
+            return out;
+        },
+        else => return error.InvalidKeyBinding,
+    }
 }
 
 fn parseScope(a: std.mem.Allocator, v: yaml.Yaml.Value) ![]Binding {
@@ -395,6 +459,25 @@ pub fn resolveConfigPath(gpa: std.mem.Allocator) !ResolvedPath {
 }
 
 // ─── tests ─────────────────────────────────────────────────────────────────
+
+test "parses agent defaults and runtime overrides" {
+    const src =
+        \\agents:
+        \\  default: pi
+        \\  codex:
+        \\    bin: codex-nightly
+        \\    args: ["exec", "--skip-git-repo-check"]
+        \\  opencode: oc
+        \\
+    ;
+    var cfg = try parse(std.testing.allocator, src);
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("pi", cfg.agents.default);
+    try std.testing.expectEqualStrings("codex-nightly", cfg.agents.codex.bin);
+    try std.testing.expectEqual(@as(usize, 2), cfg.agents.codex.args.len);
+    try std.testing.expectEqualStrings("--skip-git-repo-check", cfg.agents.codex.args[1]);
+    try std.testing.expectEqualStrings("oc", cfg.agents.opencode.bin);
+}
 
 test "parses minimal keymap" {
     const src =

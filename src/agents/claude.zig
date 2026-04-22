@@ -41,14 +41,6 @@ pub const Adapter = struct {
     ) anyerror!void {
         const self: *Adapter = @ptrCast(@alignCast(ptr));
 
-        // Record the user turn immediately so the UI reflects the submission.
-        try sp.appendLog(session_id, .{
-            .timestamp_ms = std.time.milliTimestamp(),
-            .kind = .user,
-            .content = prompt,
-            .meta = "",
-        });
-
         // Every arg needs to outlive the worker thread — allocate on gpa and
         // own them inside Ctx, freed by the worker on exit.
         var ctx = try self.gpa.create(Ctx);
