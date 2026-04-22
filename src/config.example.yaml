@@ -45,6 +45,7 @@ keymap:
     cancel: "esc"
   session:
     enter_insert: "i"
+    toggle_prompt_mode: "shift+tab"
     search_sessions: "/"
     create_sub_session: "a"
     delete_session: "d"

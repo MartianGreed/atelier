@@ -11,11 +11,85 @@ const config = @import("../config.zig");
 
 pub const Focus = enum { prompt, timeline, sidebar };
 pub const Mode = enum { normal, insert };
+pub const PromptMode = enum { build, plan };
+
+const Attachment = union(enum) {
+    file: FileAttachment,
+    session: SessionAttachment,
+
+    fn deinit(self: *Attachment, a: std.mem.Allocator) void {
+        switch (self.*) {
+            .file => |*file| {
+                a.free(file.relative_path);
+                a.free(file.label);
+            },
+            .session => |*sess| {
+                a.free(sess.session_id);
+                a.free(sess.label);
+            },
+        }
+    }
+
+    fn label(self: Attachment) []const u8 {
+        return switch (self) {
+            .file => |file| file.label,
+            .session => |sess| sess.label,
+        };
+    }
+};
+
+const FileAttachment = struct {
+    relative_path: []u8,
+    label: []u8,
+};
+
+const SessionAttachment = struct {
+    session_id: []u8,
+    label: []u8,
+};
+
+const PromptOverlayKind = enum { session_picker, file_picker };
+
+const PromptOverlay = struct {
+    kind: PromptOverlayKind,
+    query: vaxis.widgets.TextInput,
+    selected: u32,
+
+    fn init(a: std.mem.Allocator, kind: PromptOverlayKind) PromptOverlay {
+        return .{
+            .kind = kind,
+            .query = .init(a),
+            .selected = 0,
+        };
+    }
+
+    fn deinit(self: *PromptOverlay) void {
+        self.query.deinit();
+    }
+};
+
+const OverlayItem = struct {
+    label: []const u8,
+    subtitle: []const u8 = "",
+    attachment: AttachmentDraft,
+};
+
+const AttachmentDraft = union(enum) {
+    file: struct {
+        relative_path: []const u8,
+        label: []const u8,
+    },
+    session: struct {
+        session_id: []const u8,
+        label: []const u8,
+    },
+};
 
 pub const State = struct {
     allocator: std.mem.Allocator,
     focus: Focus,
     mode: Mode,
+    prompt_mode: PromptMode,
     scroll: u16,
     sidebar_selected: u32,
     collapsed_projects: std.ArrayList([]u8),
@@ -24,12 +98,15 @@ pub const State = struct {
     pending_delete_session_id: ?[]u8,
     inspector_open: bool,
     prompt: vaxis.widgets.TextInput,
+    attachments: std.ArrayList(Attachment),
+    overlay: ?PromptOverlay,
 
     pub fn init(allocator: std.mem.Allocator) State {
         return .{
             .allocator = allocator,
             .focus = .prompt,
             .mode = .insert,
+            .prompt_mode = .build,
             .scroll = 0,
             .sidebar_selected = 0,
             .collapsed_projects = .empty,
@@ -38,37 +115,48 @@ pub const State = struct {
             .pending_delete_session_id = null,
             .inspector_open = true,
             .prompt = .init(allocator),
+            .attachments = .empty,
+            .overlay = null,
         };
     }
 
     pub fn deinit(self: *State) void {
         self.clearCollapsedProjects();
         self.clearPendingDelete();
+        self.clearPromptOverlay();
+        self.clearAttachments();
         self.collapsed_projects.deinit(self.allocator);
         self.sidebar_query.deinit();
         self.prompt.deinit();
+        self.attachments.deinit(self.allocator);
     }
 
     pub fn reset(self: *State) void {
         self.prompt.clearAndFree();
         self.focus = .prompt;
         self.mode = .insert;
+        self.prompt_mode = .build;
         self.scroll = 0;
         self.sidebar_selected = 0;
         self.clearCollapsedProjects();
         self.sidebar_search_active = false;
         self.sidebar_query.clearAndFree();
         self.clearPendingDelete();
+        self.clearPromptOverlay();
+        self.clearAttachments();
     }
 
     pub fn resetForSessionSwitch(self: *State) void {
         self.prompt.clearAndFree();
         self.scroll = 0;
         self.mode = .insert;
+        self.prompt_mode = .build;
         self.focus = .prompt;
         self.sidebar_search_active = false;
         self.sidebar_query.clearAndFree();
         self.clearPendingDelete();
+        self.clearPromptOverlay();
+        self.clearAttachments();
     }
 
     fn clearCollapsedProjects(self: *State) void {
@@ -80,6 +168,16 @@ pub const State = struct {
         if (self.pending_delete_session_id) |id| self.allocator.free(id);
         self.pending_delete_session_id = null;
     }
+
+    fn clearPromptOverlay(self: *State) void {
+        if (self.overlay) |*overlay| overlay.deinit();
+        self.overlay = null;
+    }
+
+    fn clearAttachments(self: *State) void {
+        for (self.attachments.items) |*attachment| attachment.deinit(self.allocator);
+        self.attachments.clearRetainingCapacity();
+    }
 };
 
 pub const Outcome = enum {
@@ -89,12 +187,22 @@ pub const Outcome = enum {
     sidebar_activate,
     create_sub_session,
     delete_session_requested,
+    overlay_attach_selected,
 };
 
 pub fn ownsKeyBeforeGlobal(s: *const State, key: vaxis.Key) bool {
     if (s.mode == .insert) {
+        if (s.overlay != null) {
+            if (key.matches(vaxis.Key.escape, .{}) or key.matches('c', .{ .ctrl = true })) return true;
+            if (key.matches(vaxis.Key.enter, .{})) return true;
+            if (key.matches(vaxis.Key.down, .{}) or key.matches(vaxis.Key.up, .{})) return true;
+            if (key.matches(vaxis.Key.tab, .{ .shift = true })) return true;
+            return widgets.textInputOwnsKey(key);
+        }
         if (key.matches(vaxis.Key.escape, .{}) or key.matches('c', .{ .ctrl = true })) return true;
         if (key.matches(vaxis.Key.enter, .{}) or key.matches(vaxis.Key.enter, .{ .ctrl = true })) return true;
+        if (key.matches(vaxis.Key.tab, .{ .shift = true })) return true;
+        if (s.prompt_mode == .plan and (key.matches('@', .{}) or key.matches('#', .{}))) return true;
         if (s.focus != .prompt) return false;
         return widgets.textInputOwnsKey(key);
     }
@@ -117,12 +225,34 @@ pub fn ownsKeyBeforeGlobal(s: *const State, key: vaxis.Key) bool {
 
 pub fn handleKey(s: *State, key: vaxis.Key, cfg: *const config.Config) !Outcome {
     if (s.mode == .insert) {
+        if (s.overlay != null) return handleOverlayKey(s, key, cfg);
+        if (cfg.lookup(.session, key)) |action| {
+            if (action == .toggle_prompt_mode) {
+                togglePromptMode(s);
+                return .none;
+            }
+        } else if (key.matches(vaxis.Key.tab, .{ .shift = true })) {
+            togglePromptMode(s);
+            return .none;
+        }
+        if (s.prompt_mode == .plan and key.matches('@', .{})) {
+            try openPromptOverlay(s, .session_picker);
+            return .none;
+        }
+        if (s.prompt_mode == .plan and key.matches('#', .{})) {
+            try openPromptOverlay(s, .file_picker);
+            return .none;
+        }
         if (isInsertExitKey(key)) {
             leaveInsertMode(s);
             return .none;
         }
         if (promptScrollAction(cfg, key)) |action| {
             return handleSessionAction(s, action) orelse .none;
+        }
+        if (key.matches(vaxis.Key.backspace, .{}) and promptBufferLen(s) == 0 and s.attachments.items.len > 0) {
+            removeLastAttachment(s);
+            return .none;
         }
 
         // Plain/modified Enter on the prompt field always submits, regardless
@@ -212,6 +342,15 @@ fn leaveInsertMode(s: *State) void {
     if (s.focus == .prompt) s.focus = .timeline;
 }
 
+fn togglePromptMode(s: *State) void {
+    s.prompt_mode = switch (s.prompt_mode) {
+        .build => .plan,
+        .plan => .build,
+    };
+    s.clearPromptOverlay();
+    s.focus = .prompt;
+}
+
 const SidebarDirection = enum { next, prev };
 
 fn startSidebarSearch(s: *State) void {
@@ -230,6 +369,57 @@ fn moveSidebarSelection(s: *State, direction: SidebarDirection) void {
     }
 }
 
+fn openPromptOverlay(s: *State, kind: PromptOverlayKind) !void {
+    s.clearPromptOverlay();
+    s.overlay = PromptOverlay.init(s.allocator, kind);
+    s.focus = .prompt;
+}
+
+fn handleOverlayKey(s: *State, key: vaxis.Key, cfg: *const config.Config) !Outcome {
+    if (cfg.lookup(.session, key)) |action| {
+        if (action == .toggle_prompt_mode) {
+            togglePromptMode(s);
+            return .none;
+        }
+    } else if (key.matches(vaxis.Key.tab, .{ .shift = true })) {
+        togglePromptMode(s);
+        return .none;
+    }
+
+    if (key.matches(vaxis.Key.escape, .{}) or key.matches('c', .{ .ctrl = true })) {
+        s.clearPromptOverlay();
+        return .none;
+    }
+    if (key.matches(vaxis.Key.enter, .{})) return .overlay_attach_selected;
+
+    if (key.matches(vaxis.Key.down, .{})) {
+        if (s.overlay) |*overlay| overlay.selected +|= 1;
+        return .none;
+    }
+    if (key.matches(vaxis.Key.up, .{})) {
+        if (s.overlay) |*overlay| overlay.selected -|= 1;
+        return .none;
+    }
+
+    if (s.overlay) |*overlay| {
+        const before = overlay.query.buf.realLength();
+        try overlay.query.update(.{ .key_press = key });
+        const after = overlay.query.buf.realLength();
+        if (before != after) overlay.selected = 0;
+    }
+    return .none;
+}
+
+fn promptBufferLen(s: *const State) usize {
+    return s.prompt.buf.realLength();
+}
+
+fn removeLastAttachment(s: *State) void {
+    if (s.attachments.items.len == 0) return;
+    var attachment = s.attachments.pop() orelse return;
+    attachment.deinit(s.allocator);
+}
+
 fn promptScrollAction(cfg: *const config.Config, key: vaxis.Key) ?config.Action {
     if (!key.mods.ctrl) return null;
     const action = cfg.lookup(.session, key) orelse return null;
@@ -243,6 +433,10 @@ fn handleSessionAction(s: *State, action: config.Action) ?Outcome {
     return switch (action) {
         .enter_insert => blk: {
             enterInsertMode(s);
+            break :blk .none;
+        },
+        .toggle_prompt_mode => blk: {
+            togglePromptMode(s);
             break :blk .none;
         },
         .send_prompt => if (s.mode == .insert) .submit else null,
@@ -314,7 +508,7 @@ pub fn render(
 
     const layout = computeSessionLayout(root.width, root.height, s.inspector_open);
 
-    try drawTopbar(a, root.child(.{ .height = layout.top_h }), p, session, busy, tick_phase);
+    try drawTopbar(a, root.child(.{ .height = layout.top_h }), p, session);
 
     const footer = root.child(.{
         .y_off = @intCast(layout.footer_y),
@@ -322,9 +516,12 @@ pub fn render(
     });
     try drawFooter(a, footer, p, cfg, s.focus, s.mode);
 
-    try drawContent(a, root, layout, p, s, session, projects, sessions);
+    try drawContent(a, root, layout, p, s, session, projects, sessions, busy, tick_phase);
 
     if (layout.prompt_h > 0 and layout.main_w > 0) {
+        if (s.overlay != null) {
+            try drawPromptOverlay(a, root, layout, p, s, session, projects, sessions);
+        }
         const prompt_win = root.child(.{
             .x_off = @intCast(layout.main_x),
             .y_off = @intCast(layout.prompt_y),
@@ -385,7 +582,17 @@ fn computeSessionLayout(width: u16, height: u16, inspector_open: bool) SessionLa
     };
 }
 
-fn drawTopbar(_: std.mem.Allocator, bar: vaxis.Window, p: theme.Palette, session: state.Session, busy: bool, tick_phase: u32) !void {
+fn busyStatusLabel(busy: bool, tick_phase: u32) []const u8 {
+    if (!busy) return "running";
+    return switch (tick_phase % 4) {
+        0 => "working",
+        1 => "working.",
+        2 => "working..",
+        else => "working...",
+    };
+}
+
+fn drawTopbar(_: std.mem.Allocator, bar: vaxis.Window, p: theme.Palette, session: state.Session) !void {
     if (bar.height == 0) return;
     widgets.fillBg(bar, p.surface);
 
@@ -399,24 +606,10 @@ fn drawTopbar(_: std.mem.Allocator, bar: vaxis.Window, p: theme.Palette, session
     const row: u16 = if (bar.height > 1) 1 else 0;
     widgets.printLeft(bar, row, 2, &left);
 
-    const status_label = if (busy)
-        switch (tick_phase % 4) {
-            0 => "working",
-            1 => "working.",
-            2 => "working..",
-            else => "working...",
-        }
-    else
-        "running";
     const right = [_]vaxis.Segment{
-        .{ .text = " ", .style = .{ .fg = p.text, .bg = p.surface_select } },
-        widgets.dotSegment(p.live, p.surface_select),
-        .{ .text = status_label, .style = .{ .fg = p.text, .bg = p.surface_select } },
-        .{ .text = " ", .style = .{ .bg = p.surface_select } },
-        .{ .text = "  ", .style = .{ .bg = p.surface } },
         .{ .text = session.model, .style = .{ .fg = p.muted, .bg = p.surface } },
     };
-    const right_w: u16 = @intCast(1 + 2 + status_label.len + 1 + 2 + session.model.len);
+    const right_w: u16 = @intCast(session.model.len);
     widgets.printRight(bar, 0, right_w + 2, &right);
 
     widgets.hline(bar, bar.height - 1, p.border, p.surface);
@@ -502,6 +695,8 @@ fn drawContent(
     session: state.Session,
     projects: []const state.Project,
     sessions: []const state.Session,
+    busy: bool,
+    tick_phase: u32,
 ) !void {
     if (layout.workspace_h == 0) return;
 
@@ -522,7 +717,7 @@ fn drawContent(
             .width = layout.main_w,
             .height = layout.main_content_h,
         });
-        try drawMain(a, main, p, s, session);
+        try drawMain(a, main, p, s, session, busy, tick_phase);
     }
 
     if (layout.inspector_w > 0) {
@@ -922,7 +1117,7 @@ fn plural(n: u32) []const u8 {
 
 // ─── main pane ────────────────────────────────────────────────────────────
 
-fn drawMain(a: std.mem.Allocator, main: vaxis.Window, p: theme.Palette, s: *State, session: state.Session) !void {
+fn drawMain(a: std.mem.Allocator, main: vaxis.Window, p: theme.Palette, s: *State, session: state.Session, busy: bool, tick_phase: u32) !void {
     widgets.fillBg(main, p.bg);
 
     const header_h: u16 = if (main.height >= 8) 6 else @min(@as(u16, 5), main.height);
@@ -933,7 +1128,7 @@ fn drawMain(a: std.mem.Allocator, main: vaxis.Window, p: theme.Palette, s: *Stat
     const timeline_h: u16 = main.height -| timeline_y;
     if (timeline_h == 0) return;
     const timeline = main.child(.{ .y_off = @intCast(timeline_y), .height = timeline_h });
-    try drawTimeline(a, timeline, p, s, session);
+    try drawTimeline(a, timeline, p, s, session, busy, tick_phase);
 }
 
 fn drawMainHeader(a: std.mem.Allocator, h: vaxis.Window, p: theme.Palette, session: state.Session) !void {
@@ -960,7 +1155,7 @@ fn drawMainHeader(a: std.mem.Allocator, h: vaxis.Window, p: theme.Palette, sessi
     if (h.height > 0) widgets.hline(h, h.height - 1, p.border, p.bg);
 }
 
-fn drawTimeline(a: std.mem.Allocator, tl: vaxis.Window, p: theme.Palette, s: *State, session: state.Session) !void {
+fn drawTimeline(a: std.mem.Allocator, tl: vaxis.Window, p: theme.Palette, s: *State, session: state.Session, busy: bool, tick_phase: u32) !void {
     widgets.fillBg(tl, p.bg);
 
     if (tl.height < 4) return;
@@ -987,9 +1182,11 @@ fn drawTimeline(a: std.mem.Allocator, tl: vaxis.Window, p: theme.Palette, s: *St
     if (content_w < 10) return;
 
     const viewport_h = tl.height -| 4;
+    const loader_h: u16 = if (busy and viewport_h > 1) 2 else if (busy and viewport_h > 0) 1 else 0;
+    const entries_viewport_h = viewport_h -| loader_h;
     const total_h = try timelineContentHeight(a, entries, content_w);
-    clampTimelineScrollRows(&s.scroll, total_h, viewport_h);
-    const viewport = timelineViewport(total_h, viewport_h, s.scroll);
+    clampTimelineScrollRows(&s.scroll, total_h, entries_viewport_h);
+    const viewport = timelineViewport(total_h, entries_viewport_h, s.scroll);
     if (entries.len > 1 and tl.width > tabs_w + 16) {
         const pos = if (s.scroll == 0)
             try std.fmt.allocPrint(a, "latest", .{})
@@ -1003,7 +1200,7 @@ fn drawTimeline(a: std.mem.Allocator, tl: vaxis.Window, p: theme.Palette, s: *St
         widgets.printLeft(tl, 1, pos_x, &pos_seg);
     }
 
-    const viewport_win = tl.child(.{ .y_off = 4, .height = viewport_h });
+    const viewport_win = tl.child(.{ .y_off = 4, .height = entries_viewport_h });
     var row: u16 = 0;
     for (entries, 0..) |entry, i| {
         const block_h: u16 = try heightOf(a, entry, content_w);
@@ -1018,6 +1215,37 @@ fn drawTimeline(a: std.mem.Allocator, tl: vaxis.Window, p: theme.Palette, s: *St
         row +|= block_h;
         if (i + 1 < entries.len) row +|= 1;
     }
+
+    if (loader_h > 0) {
+        const loader_win = tl.child(.{ .y_off = @intCast(4 + entries_viewport_h), .height = loader_h });
+        drawTimelineLoader(loader_win, p, gutter, session.backend, tick_phase);
+    }
+}
+
+fn drawTimelineLoader(tl: vaxis.Window, p: theme.Palette, gutter: TimelineGutter, backend: []const u8, tick_phase: u32) void {
+    if (tl.height == 0) return;
+    widgets.fillBg(tl, p.bg);
+    const row: u16 = if (tl.height > 1) 1 else 0;
+    if (gutter.rail_col < tl.width) {
+        var y: u16 = 0;
+        while (y < tl.height) : (y += 1) {
+            const glyph = if (y == row) "●" else "│";
+            const fg = if (y == row) p.live else p.inactive;
+            tl.writeCell(gutter.rail_col, y, .{
+                .char = .{ .grapheme = glyph, .width = 1 },
+                .style = .{ .fg = fg, .bg = p.bg },
+            });
+        }
+    }
+
+    const label = timelineLabel(.agent, backend);
+    const status = busyStatusLabel(true, tick_phase);
+    const segs = [_]vaxis.Segment{
+        .{ .text = label, .style = .{ .fg = p.live, .bg = p.bg, .bold = true } },
+        .{ .text = "  ", .style = .{ .bg = p.bg } },
+        .{ .text = status, .style = .{ .fg = p.dim, .bg = p.bg } },
+    };
+    widgets.printLeft(tl, row, gutter.content_x, &segs);
 }
 
 fn visibleTimelineEntries(a: std.mem.Allocator, log: []const state.LogEntry) ![]state.LogEntry {
@@ -2072,7 +2300,8 @@ fn drawPrompt(win: vaxis.Window, p: theme.Palette, s: *State) void {
     widgets.hline(win, 0, p.border, p.bg);
 
     const card_y: u16 = 1;
-    const card_h: u16 = if (win.height >= 4) 3 else 2;
+    const show_context_row = (s.prompt_mode == .plan or s.attachments.items.len > 0 or s.overlay != null) and win.height >= 5;
+    const card_h: u16 = if (show_context_row) 4 else if (win.height >= 4) 3 else 2;
     if (card_y + card_h > win.height) return;
     const card = win.child(.{
         .x_off = 4,
@@ -2080,24 +2309,46 @@ fn drawPrompt(win: vaxis.Window, p: theme.Palette, s: *State) void {
         .width = win.width -| 8,
         .height = card_h,
     });
+    const accent = promptAccent(p, s.prompt_mode);
+    const border_fg = if (s.mode == .insert) accent else p.border;
     widgets.fillBg(card, p.surface);
-    const border_fg = if (s.mode == .insert) p.text else p.border;
     widgets.roundedBorder(card, border_fg, p.surface);
 
+    const inner_y: u16 = if (card_h > 2) 1 else 0;
+    const inner_h: u16 = if (card_h >= 4) 2 else 1;
     const inner = card.child(.{
         .x_off = 2,
-        .y_off = if (card_h > 2) 1 else 0,
+        .y_off = @intCast(inner_y),
         .width = card.width -| 4,
-        .height = 1,
+        .height = inner_h,
     });
+    const input_row: u16 = if (inner.height > 1) 1 else 0;
+
+    if (inner.height > 1) {
+        drawPromptContextRow(inner, p, s, accent);
+    }
+
     const prompt_glyph = [_]vaxis.Segment{
-        .{ .text = "› ", .style = .{ .fg = p.text, .bg = p.surface, .bold = true } },
+        .{ .text = "› ", .style = .{ .fg = accent, .bg = p.surface, .bold = true } },
     };
-    widgets.printLeft(inner, 0, 0, &prompt_glyph);
-    const actions_w: u16 = if (inner.width > 28) 18 else 0;
+    widgets.printLeft(inner, input_row, 0, &prompt_glyph);
+
+    const prompt_mode_label = switch (s.prompt_mode) {
+        .build => " BUILD ",
+        .plan => " PLAN ",
+    };
+    const run_label = " Run ↵ ";
+    const mode_label = switch (s.mode) {
+        .insert => " INSERT ",
+        .normal => " NORMAL ",
+    };
+    const actions_w: u16 = if (inner.width > 38)
+        @intCast(mode_label.len + 2 + prompt_mode_label.len + 2 + run_label.len)
+    else
+        0;
     const input_win = inner.child(.{
         .x_off = 2,
-        .y_off = 0,
+        .y_off = @intCast(input_row),
         .width = inner.width -| (2 + actions_w),
         .height = 1,
     });
@@ -2122,33 +2373,532 @@ fn drawPrompt(win: vaxis.Window, p: theme.Palette, s: *State) void {
 
     if (actions_w > 0) {
         const action_x = inner.width - actions_w;
-        const mode_label = switch (s.mode) {
-            .insert => " INSERT ",
-            .normal => " NORMAL ",
-        };
         const mode_style = switch (s.mode) {
             .insert => vaxis.Style{ .fg = p.bg, .bg = p.text, .bold = true },
             .normal => vaxis.Style{ .fg = p.text, .bg = p.surface_select, .bold = true },
         };
+        const prompt_mode_style = switch (s.prompt_mode) {
+            .build => vaxis.Style{ .fg = p.text, .bg = p.surface_select, .bold = true },
+            .plan => vaxis.Style{ .fg = p.bg, .bg = accent, .bold = true },
+        };
+        const run_style = switch (s.prompt_mode) {
+            .build => vaxis.Style{ .fg = p.bg, .bg = p.text, .bold = true },
+            .plan => vaxis.Style{ .fg = p.bg, .bg = accent, .bold = true },
+        };
         const actions = [_]vaxis.Segment{
             .{ .text = mode_label, .style = mode_style },
             .{ .text = "  ", .style = .{ .bg = p.surface } },
-            .{ .text = " Run ↵ ", .style = .{ .fg = p.bg, .bg = p.text, .bold = true } },
+            .{ .text = prompt_mode_label, .style = prompt_mode_style },
+            .{ .text = "  ", .style = .{ .bg = p.surface } },
+            .{ .text = run_label, .style = run_style },
         };
-        widgets.printLeft(inner, 0, action_x, &actions);
+        widgets.printLeft(inner, input_row, action_x, &actions);
     }
 
     if (card_y + card_h < win.height) {
-        const hints = [_]vaxis.Segment{
-            .{ .text = "[/]", .style = .{ .fg = p.text, .bg = p.surface_select, .bold = true } },
-            .{ .text = " commands  ", .style = .{ .fg = p.dim, .bg = p.bg } },
-            .{ .text = "[@]", .style = .{ .fg = p.text, .bg = p.surface_select, .bold = true } },
-            .{ .text = " attach session  ", .style = .{ .fg = p.dim, .bg = p.bg } },
-            .{ .text = "[#]", .style = .{ .fg = p.text, .bg = p.surface_select, .bold = true } },
-            .{ .text = " reference file", .style = .{ .fg = p.dim, .bg = p.bg } },
-        };
-        widgets.printLeft(win, card_y + card_h, 4, &hints);
+        const hint_badge_bg = if (s.prompt_mode == .plan) accent else p.surface_select;
+        switch (s.prompt_mode) {
+            .build => {
+                const hints = [_]vaxis.Segment{
+                    .{ .text = "[/]", .style = .{ .fg = p.text, .bg = p.surface_select, .bold = true } },
+                    .{ .text = " commands ", .style = .{ .fg = p.dim, .bg = p.bg } },
+                    .{ .text = "·", .style = .{ .fg = p.border, .bg = p.bg } },
+                    .{ .text = " ", .style = .{ .bg = p.bg } },
+                    .{ .text = "[⇧Tab]", .style = .{ .fg = p.text, .bg = hint_badge_bg, .bold = true } },
+                    .{ .text = " plan", .style = .{ .fg = p.dim, .bg = p.bg } },
+                };
+                widgets.printLeft(win, card_y + card_h, 4, &hints);
+            },
+            .plan => {
+                const hints = [_]vaxis.Segment{
+                    .{ .text = "[@]", .style = .{ .fg = p.bg, .bg = hint_badge_bg, .bold = true } },
+                    .{ .text = " session ", .style = .{ .fg = p.dim, .bg = p.bg } },
+                    .{ .text = "·", .style = .{ .fg = p.border, .bg = p.bg } },
+                    .{ .text = " ", .style = .{ .bg = p.bg } },
+                    .{ .text = "[#]", .style = .{ .fg = p.bg, .bg = hint_badge_bg, .bold = true } },
+                    .{ .text = " file ", .style = .{ .fg = p.dim, .bg = p.bg } },
+                    .{ .text = "·", .style = .{ .fg = p.border, .bg = p.bg } },
+                    .{ .text = " ", .style = .{ .bg = p.bg } },
+                    .{ .text = "[⇧Tab]", .style = .{ .fg = p.text, .bg = p.surface_select, .bold = true } },
+                    .{ .text = " build", .style = .{ .fg = p.dim, .bg = p.bg } },
+                };
+                widgets.printLeft(win, card_y + card_h, 4, &hints);
+            },
+        }
     }
+}
+
+fn promptAccent(p: theme.Palette, prompt_mode: PromptMode) theme.Color {
+    return switch (prompt_mode) {
+        .build => p.text,
+        .plan => p.warn,
+    };
+}
+
+fn drawPromptContextRow(inner: vaxis.Window, p: theme.Palette, s: *const State, accent: theme.Color) void {
+    if (inner.height < 2) return;
+    const row: u16 = 0;
+    if (s.attachments.items.len == 0) {
+        switch (s.prompt_mode) {
+            .build => {
+                const empty = [_]vaxis.Segment{
+                    .{ .text = "No attached context", .style = .{ .fg = p.label, .bg = p.surface } },
+                };
+                widgets.printLeft(inner, row, 0, &empty);
+            },
+            .plan => {
+                const empty = [_]vaxis.Segment{
+                    .{ .text = "Plan context:", .style = .{ .fg = accent, .bg = p.surface, .bold = true } },
+                    .{ .text = "  @ session  ", .style = .{ .fg = p.dim, .bg = p.surface } },
+                    .{ .text = "# file", .style = .{ .fg = p.dim, .bg = p.surface } },
+                };
+                widgets.printLeft(inner, row, 0, &empty);
+            },
+        }
+        return;
+    }
+
+    var x: u16 = 0;
+    for (s.attachments.items) |attachment| {
+        const label = attachment.label();
+        const chip_w: u16 = @intCast(@min(label.len + 2, std.math.maxInt(u16)));
+        if (x + chip_w >= inner.width) break;
+        const seg = [_]vaxis.Segment{
+            .{ .text = " ", .style = .{ .bg = accent } },
+            .{ .text = label, .style = .{ .fg = p.bg, .bg = accent, .bold = true } },
+            .{ .text = " ", .style = .{ .bg = accent } },
+        };
+        widgets.printLeft(inner, row, x, &seg);
+        x +|= chip_w + 1;
+        if (x >= inner.width) break;
+    }
+}
+
+fn drawPromptOverlay(
+    a: std.mem.Allocator,
+    root: vaxis.Window,
+    layout: SessionLayout,
+    p: theme.Palette,
+    s: *State,
+    session: state.Session,
+    projects: []const state.Project,
+    sessions: []const state.Session,
+) !void {
+    const overlay = s.overlay orelse return;
+    if (layout.main_w <= 10 or layout.prompt_y <= layout.workspace_y + 1) return;
+
+    const max_h: u16 = @min(@as(u16, 8), layout.prompt_y -| layout.workspace_y -| 1);
+    if (max_h < 4) return;
+    const width: u16 = @min(layout.main_w -| 8, @as(u16, 88));
+    if (width < 24) return;
+
+    const x: u16 = layout.main_x + (layout.main_w - width) / 2;
+    const y: u16 = layout.prompt_y - max_h;
+    const panel = root.child(.{
+        .x_off = @intCast(x),
+        .y_off = @intCast(y),
+        .width = width,
+        .height = max_h,
+    });
+    widgets.fillBg(panel, p.surface);
+    widgets.roundedBorder(panel, p.warn, p.surface);
+
+    const title = switch (overlay.kind) {
+        .session_picker => "Attach session context",
+        .file_picker => "Attach file context",
+    };
+    const title_seg = [_]vaxis.Segment{
+        .{ .text = title, .style = .{ .fg = p.warn, .bg = p.surface, .bold = true } },
+    };
+    widgets.printLeft(panel, 1, 2, &title_seg);
+
+    const query_win = panel.child(.{ .x_off = 2, .y_off = 2, .width = panel.width -| 4, .height = 1 });
+    widgets.fillBg(query_win, p.bg);
+    const prefix = [_]vaxis.Segment{
+        .{ .text = "⌕ ", .style = .{ .fg = p.warn, .bg = p.bg, .bold = true } },
+    };
+    widgets.printLeft(query_win, 0, 1, &prefix);
+    const query_input = query_win.child(.{ .x_off = 3, .width = query_win.width -| 4, .height = 1 });
+    if (overlay.query.buf.realLength() > 0) {
+        if (s.overlay) |*live_overlay| live_overlay.query.drawWithStyle(query_input, .{ .fg = p.text, .bg = p.bg });
+    } else {
+        const placeholder = switch (overlay.kind) {
+            .session_picker => "Search sessions…",
+            .file_picker => "Search files…",
+        };
+        const ph = [_]vaxis.Segment{
+            .{ .text = placeholder, .style = .{ .fg = p.label, .bg = p.bg } },
+        };
+        widgets.printLeft(query_input, 0, 0, &ph);
+    }
+
+    const items = try overlayItems(a, s, session, projects, sessions);
+    defer a.free(items);
+    clampOverlaySelection(s, items.len);
+
+    const visible_rows: u16 = panel.height -| 4;
+    if (items.len == 0) {
+        const empty = [_]vaxis.Segment{
+            .{ .text = "No matching context", .style = .{ .fg = p.label, .bg = p.surface } },
+        };
+        widgets.printLeft(panel, 4, 2, &empty);
+        return;
+    }
+
+    var row: u16 = 0;
+    while (row < visible_rows and row < items.len) : (row += 1) {
+        const idx: usize = row;
+        const selected = idx == s.overlay.?.selected;
+        const bg = if (selected) p.surface_select else p.surface;
+        const item_win = panel.child(.{ .x_off = 1, .y_off = @intCast(4 + row), .width = panel.width -| 2, .height = 1 });
+        widgets.fillBg(item_win, bg);
+        const leading = [_]vaxis.Segment{
+            .{ .text = if (selected) "› " else "  ", .style = .{ .fg = p.warn, .bg = bg, .bold = true } },
+            .{ .text = items[idx].label, .style = .{ .fg = p.text, .bg = bg, .bold = selected } },
+        };
+        widgets.printLeft(item_win, 0, 1, &leading);
+        if (items[idx].subtitle.len > 0 and item_win.width > 8 + items[idx].label.len) {
+            const subtitle = [_]vaxis.Segment{
+                .{ .text = "  ", .style = .{ .bg = bg } },
+                .{ .text = items[idx].subtitle, .style = .{ .fg = p.dim, .bg = bg } },
+            };
+            widgets.printLeft(item_win, 0, 3 + @as(u16, @intCast(items[idx].label.len)), &subtitle);
+        }
+    }
+}
+
+fn clampOverlaySelection(s: *State, count: usize) void {
+    if (s.overlay) |*overlay| {
+        if (count == 0) {
+            overlay.selected = 0;
+        } else if (overlay.selected >= count) {
+            overlay.selected = @intCast(count - 1);
+        }
+    }
+}
+
+fn overlayQueryText(a: std.mem.Allocator, overlay: *const PromptOverlay) ![]const u8 {
+    return try std.fmt.allocPrint(a, "{s}{s}", .{ overlay.query.buf.firstHalf(), overlay.query.buf.secondHalf() });
+}
+
+fn overlayItems(
+    a: std.mem.Allocator,
+    s: *const State,
+    session: state.Session,
+    projects: []const state.Project,
+    sessions: []const state.Session,
+) ![]OverlayItem {
+    const overlay = s.overlay orelse return &.{};
+    return switch (overlay.kind) {
+        .session_picker => try sessionOverlayItems(a, overlay, projects, sessions),
+        .file_picker => try fileOverlayItems(a, overlay, session, projects),
+    };
+}
+
+fn sessionOverlayItems(
+    a: std.mem.Allocator,
+    overlay: PromptOverlay,
+    projects: []const state.Project,
+    sessions: []const state.Session,
+) ![]OverlayItem {
+    var out: std.ArrayList(OverlayItem) = .empty;
+    const query = std.mem.trim(u8, try overlayQueryText(a, &overlay), " \t\r\n");
+    const max_items: usize = 6;
+
+    for (sessions) |sess| {
+        if (out.items.len >= max_items) break;
+        const preview = try sidebarSessionPreview(a, sess);
+        const project_name = projectNameFor(sess.project_id, projects) orelse sess.project_id;
+        if (query.len > 0 and
+            !fuzzyContains(preview, query) and
+            !fuzzyContains(sess.title, query) and
+            !fuzzyContains(sess.backend, query) and
+            !fuzzyContains(project_name, query))
+        {
+            continue;
+        }
+        const subtitle = try std.fmt.allocPrint(a, "{s}  ·  {s}", .{ project_name, sess.backend });
+        try out.append(a, .{
+            .label = preview,
+            .subtitle = subtitle,
+            .attachment = .{ .session = .{
+                .session_id = sess.id,
+                .label = preview,
+            } },
+        });
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn fileOverlayItems(
+    a: std.mem.Allocator,
+    overlay: PromptOverlay,
+    session: state.Session,
+    projects: []const state.Project,
+) ![]OverlayItem {
+    const root = projectPathForSession(a, session, projects) orelse return &.{};
+    const query = std.mem.trim(u8, try overlayQueryText(a, &overlay), " \t\r\n");
+    var out: std.ArrayList(OverlayItem) = .empty;
+    var dir = std.fs.openDirAbsolute(root, .{ .iterate = true }) catch return &.{};
+    defer dir.close();
+
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+
+    const max_items: usize = 6;
+    while (try walker.next()) |entry| {
+        if (entry.kind != .file) continue;
+        if (pathContainsSkippedDir(entry.path)) continue;
+        if (query.len > 0 and !fuzzyContains(entry.path, query) and !fuzzyContains(std.fs.path.basename(entry.path), query)) continue;
+        try out.append(a, .{
+            .label = entry.path,
+            .attachment = .{ .file = .{
+                .relative_path = entry.path,
+                .label = entry.path,
+            } },
+        });
+        if (out.items.len >= max_items) break;
+    }
+
+    return out.toOwnedSlice(a);
+}
+
+fn shouldSkipOverlayDir(name: []const u8) bool {
+    return std.mem.eql(u8, name, ".git") or
+        std.mem.eql(u8, name, ".jj") or
+        std.mem.eql(u8, name, "node_modules") or
+        std.mem.eql(u8, name, "zig-cache") or
+        std.mem.eql(u8, name, "target") or
+        std.mem.eql(u8, name, "dist") or
+        std.mem.eql(u8, name, "build");
+}
+
+fn pathContainsSkippedDir(path: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, std.fs.path.sep);
+    while (it.next()) |part| {
+        if (shouldSkipOverlayDir(part)) return true;
+    }
+    return false;
+}
+
+fn projectNameFor(project_id: []const u8, projects: []const state.Project) ?[]const u8 {
+    for (projects) |proj| {
+        if (std.mem.eql(u8, proj.id, project_id)) return proj.name;
+    }
+    return null;
+}
+
+fn projectPathForSession(a: std.mem.Allocator, session: state.Session, projects: []const state.Project) ?[]const u8 {
+    for (projects) |proj| {
+        if (!std.mem.eql(u8, proj.id, session.project_id)) continue;
+        return resolveUserPath(a, proj.path) catch null;
+    }
+    return resolveUserPath(a, session.project_id) catch null;
+}
+
+fn resolveUserPath(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, raw, "~/")) {
+        const home = std.posix.getenv("HOME") orelse return error.AccessDenied;
+        return try std.fs.path.join(a, &.{ home, raw[2..] });
+    }
+    if (std.fs.path.isAbsolute(raw)) return try a.dupe(u8, raw);
+    const cwd = try std.process.getCwdAlloc(a);
+    return try std.fs.path.join(a, &.{ cwd, raw });
+}
+
+pub fn attachSelectedOverlay(
+    a: std.mem.Allocator,
+    s: *State,
+    session: state.Session,
+    projects: []const state.Project,
+    sessions: []const state.Session,
+) !bool {
+    const items = try overlayItems(a, s, session, projects, sessions);
+    if (items.len == 0) return false;
+    clampOverlaySelection(s, items.len);
+    const selected = s.overlay.?.selected;
+    const item = items[selected];
+    const added = switch (item.attachment) {
+        .file => |file| try appendAttachment(s, .{ .file = .{
+            .relative_path = try s.allocator.dupe(u8, file.relative_path),
+            .label = try s.allocator.dupe(u8, file.label),
+        } }),
+        .session => |sess| try appendAttachment(s, .{ .session = .{
+            .session_id = try s.allocator.dupe(u8, sess.session_id),
+            .label = try s.allocator.dupe(u8, sess.label),
+        } }),
+    };
+    s.clearPromptOverlay();
+    return added;
+}
+
+fn appendAttachment(s: *State, attachment: Attachment) !bool {
+    for (s.attachments.items) |existing| {
+        if (attachmentsEqual(existing, attachment)) {
+            var owned = attachment;
+            owned.deinit(s.allocator);
+            return false;
+        }
+    }
+    try s.attachments.append(s.allocator, attachment);
+    return true;
+}
+
+fn attachmentsEqual(a0: Attachment, a1: Attachment) bool {
+    return switch (a0) {
+        .file => |left| switch (a1) {
+            .file => |right| std.mem.eql(u8, left.relative_path, right.relative_path),
+            else => false,
+        },
+        .session => |left| switch (a1) {
+            .session => |right| std.mem.eql(u8, left.session_id, right.session_id),
+            else => false,
+        },
+    };
+}
+
+pub fn takeSubmission(
+    a: std.mem.Allocator,
+    s: *State,
+    sp: state.StateProvider,
+    session: state.Session,
+    projects: []const state.Project,
+) ![]const u8 {
+    const raw = try takePrompt(s);
+    defer a.free(raw);
+    const out = switch (s.prompt_mode) {
+        .build => try a.dupe(u8, raw),
+        .plan => try composePlanningPrompt(a, s, sp, session, projects, raw),
+    };
+    s.clearAttachments();
+    s.clearPromptOverlay();
+    return out;
+}
+
+fn composePlanningPrompt(
+    a: std.mem.Allocator,
+    s: *const State,
+    sp: state.StateProvider,
+    session: state.Session,
+    projects: []const state.Project,
+    raw: []const u8,
+) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a,
+        \\You are in planning mode.
+        \\Do not implement, mutate files, or execute the plan.
+        \\Produce a decision-complete implementation plan with explicit steps, edge cases, and tests.
+        \\
+    );
+
+    if (s.attachments.items.len > 0) {
+        try out.appendSlice(a, "\nAttached context:\n");
+        for (s.attachments.items) |attachment| {
+            switch (attachment) {
+                .file => |file| try appendFileAttachmentContext(a, &out, session, projects, file),
+                .session => |sess| try appendSessionAttachmentContext(a, &out, sp, sess),
+            }
+        }
+    }
+
+    try out.appendSlice(a, "\nUser request:\n");
+    try out.appendSlice(a, raw);
+    return out.toOwnedSlice(a);
+}
+
+fn appendFileAttachmentContext(
+    a: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    session: state.Session,
+    projects: []const state.Project,
+    file: FileAttachment,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const temp = arena.allocator();
+
+    try out.appendSlice(a, "\n[File] ");
+    try out.appendSlice(a, file.relative_path);
+    try out.appendSlice(a, "\n```text\n");
+    const project_root = projectPathForSession(temp, session, projects) orelse {
+        try out.appendSlice(a, "(project path unavailable)\n```\n");
+        return;
+    };
+    const full_path = try std.fs.path.join(temp, &.{ project_root, file.relative_path });
+    const contents = readFileAttachmentPreview(temp, full_path) catch |err| {
+        const msg = try std.fmt.allocPrint(a, "(failed to read file: {s})\n```\n", .{@errorName(err)});
+        try out.appendSlice(a, msg);
+        return;
+    };
+    try out.appendSlice(a, contents.text);
+    if (contents.truncated) try out.appendSlice(a, "\n[truncated]");
+    try out.appendSlice(a, "\n```\n");
+}
+
+fn appendSessionAttachmentContext(
+    a: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    sp: state.StateProvider,
+    sess_attachment: SessionAttachment,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const temp = arena.allocator();
+
+    try out.appendSlice(a, "\n[Session] ");
+    try out.appendSlice(a, sess_attachment.label);
+    try out.appendSlice(a, "\n```text\n");
+    const attached = sp.getSession(temp, sess_attachment.session_id) catch null;
+    if (attached == null) {
+        try out.appendSlice(a, "(session unavailable)\n```\n");
+        return;
+    }
+    const sess = attached.?;
+    const visible = try visibleTimelineEntries(temp, sess.log);
+    const start: usize = visible.len -| 20;
+    var bytes: usize = 0;
+    var truncated = false;
+    for (visible[start..]) |entry| {
+        const label = timelineLabel(entry.kind, sess.backend);
+        const line = try std.fmt.allocPrint(a, "{s}: {s}\n", .{ label, entry.content });
+        if (bytes + line.len > 16 * 1024) {
+            truncated = true;
+            break;
+        }
+        bytes += line.len;
+        try out.appendSlice(a, line);
+    }
+    if (truncated or start > 0) try out.appendSlice(a, "[truncated]\n");
+    try out.appendSlice(a, "```\n");
+}
+
+const AttachmentPreview = struct {
+    text: []const u8,
+    truncated: bool,
+};
+
+fn readFileAttachmentPreview(a: std.mem.Allocator, path: []const u8) !AttachmentPreview {
+    var file = try std.fs.openFileAbsolute(path, .{});
+    defer file.close();
+    const bytes = try file.readToEndAlloc(a, 16 * 1024 + 1);
+    const truncated_by_bytes = bytes.len > 16 * 1024;
+    const clipped = if (truncated_by_bytes) bytes[0 .. 16 * 1024] else bytes;
+
+    var lines: usize = 0;
+    var cut: usize = clipped.len;
+    for (clipped, 0..) |c, idx| {
+        if (c != '\n') continue;
+        lines += 1;
+        if (lines >= 300) {
+            cut = idx + 1;
+            break;
+        }
+    }
+
+    return .{
+        .text = clipped[0..cut],
+        .truncated = truncated_by_bytes or cut < clipped.len,
+    };
 }
 
 // ─── tests ────────────────────────────────────────────────────────────────
@@ -2164,6 +2914,7 @@ fn testConfig() !config.Config {
         \\    help: "?"
         \\  session:
         \\    enter_insert: "i"
+        \\    toggle_prompt_mode: "shift+tab"
         \\    search_sessions: "/"
         \\    create_sub_session: "a"
         \\    delete_session: "d"
@@ -2225,6 +2976,47 @@ test "prompt focus uses ctrl-u and ctrl-d for timeline scrolling" {
     const got = try takePrompt(&s);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("ud", got);
+}
+
+test "insert mode shift-tab toggles prompt mode without clearing prompt" {
+    var cfg = try testConfig();
+    defer cfg.deinit();
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try typeAscii(&s, &cfg, "draft");
+    try std.testing.expectEqual(PromptMode.build, s.prompt_mode);
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, &cfg));
+    try std.testing.expectEqual(PromptMode.plan, s.prompt_mode);
+
+    const prompt = try takePrompt(&s);
+    defer std.testing.allocator.free(prompt);
+    try std.testing.expectEqualStrings("draft", prompt);
+    try s.prompt.insertSliceAtCursor(prompt);
+
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, &cfg));
+    try std.testing.expectEqual(PromptMode.build, s.prompt_mode);
+}
+
+test "plan mode opens compact attachment overlays from @ and #" {
+    var cfg = try testConfig();
+    defer cfg.deinit();
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, &cfg));
+    try std.testing.expectEqual(PromptMode.plan, s.prompt_mode);
+
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = '@', .text = "@" }, &cfg));
+    try std.testing.expect(s.overlay != null);
+    try std.testing.expectEqual(PromptOverlayKind.session_picker, s.overlay.?.kind);
+
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.escape }, &cfg));
+    try std.testing.expect(s.overlay == null);
+
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = '#', .text = "#" }, &cfg));
+    try std.testing.expect(s.overlay != null);
+    try std.testing.expectEqual(PromptOverlayKind.file_picker, s.overlay.?.kind);
 }
 
 test "insert mode submits and escape returns to normal mode first" {
@@ -2364,6 +3156,24 @@ test "session switch reset enters insert mode with prompt focus" {
     try std.testing.expect(!s.sidebar_search_active);
     try std.testing.expectEqual(@as(usize, 0), s.sidebar_query.buf.realLength());
     try std.testing.expect(s.pending_delete_session_id == null);
+}
+
+test "session switch reset clears plan mode attachments and overlay" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    s.prompt_mode = .plan;
+    try openPromptOverlay(&s, .session_picker);
+    _ = try appendAttachment(&s, .{ .session = .{
+        .session_id = try std.testing.allocator.dupe(u8, "s1"),
+        .label = try std.testing.allocator.dupe(u8, "parser work"),
+    } });
+
+    s.resetForSessionSwitch();
+
+    try std.testing.expectEqual(PromptMode.build, s.prompt_mode);
+    try std.testing.expectEqual(@as(usize, 0), s.attachments.items.len);
+    try std.testing.expect(s.overlay == null);
 }
 
 test "session shortcuts work away from prompt focus" {
@@ -2530,6 +3340,15 @@ test "sessionBusy tracks in-flight turns from raw log" {
 
     const no_log = [_]state.LogEntry{};
     try std.testing.expect(!sessionBusy(&no_log));
+}
+
+test "busyStatusLabel animates only in chrome" {
+    try std.testing.expectEqualStrings("running", busyStatusLabel(false, 0));
+    try std.testing.expectEqualStrings("working", busyStatusLabel(true, 0));
+    try std.testing.expectEqualStrings("working.", busyStatusLabel(true, 1));
+    try std.testing.expectEqualStrings("working..", busyStatusLabel(true, 2));
+    try std.testing.expectEqualStrings("working...", busyStatusLabel(true, 3));
+    try std.testing.expectEqualStrings("working", busyStatusLabel(true, 4));
 }
 
 test "sidebarSessionPreview uses first user message and flattens whitespace" {

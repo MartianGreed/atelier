@@ -36,6 +36,7 @@ pub const Action = enum {
     pause_agent,
     stop_agent,
     send_prompt,
+    toggle_prompt_mode,
 
     pub fn fromString(name: []const u8) ?Action {
         inline for (@typeInfo(Action).@"enum".fields) |f| {
@@ -129,6 +130,7 @@ const dashboard_fallback_bindings = [_]Binding{
 
 const session_fallback_bindings = [_]Binding{
     .{ .codepoint = 'i', .mods = .{}, .action = .enter_insert, .display = "i" },
+    .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true }, .action = .toggle_prompt_mode, .display = "shift+tab" },
     .{ .codepoint = '/', .mods = .{}, .action = .search_sessions, .display = "/" },
     .{ .codepoint = 'a', .mods = .{}, .action = .create_sub_session, .display = "a" },
     .{ .codepoint = 'd', .mods = .{}, .action = .delete_session, .display = "d" },

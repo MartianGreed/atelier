@@ -73,7 +73,8 @@ fn printHelp() void {
         \\KEYS IN THE TUI
         \\  Ctrl+N         new session        Ctrl+K     command palette (todo)
         \\  Enter          open first session Esc        back to dashboard
-        \\  i              toggle inspector   Ctrl+Enter send prompt / launch
+        \\  i              toggle inspector   Shift+Tab  build/plan mode
+        \\  Ctrl+Enter     send prompt / launch
         \\  j / k          scroll timeline    Tab        next form field
         \\  q | Ctrl+C     quit
         \\  All keys are rebindable in ~/.atelier/config.yaml.
@@ -450,6 +451,24 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                                     }
                                 }
                             },
+                            .overlay_attach_selected => {
+                                if (current_session_id) |current_id| {
+                                    var arena = std.heap.ArenaAllocator.init(allocator);
+                                    defer arena.deinit();
+                                    const a = arena.allocator();
+                                    const maybe = sp.getSession(a, current_id) catch null;
+                                    if (maybe) |sess| {
+                                        const projects = sp.listProjects(a) catch &.{};
+                                        const sessions = sp.listSessions(a, null) catch &.{};
+                                        const attached = session_screen.attachSelectedOverlay(a, &ss, sess, projects, sessions) catch false;
+                                        if (attached) {
+                                            setToast(&toast_text, &toast_until_ms, toast_ms, "Context attached");
+                                        } else {
+                                            setToast(&toast_text, &toast_until_ms, toast_ms, "No matching context");
+                                        }
+                                    }
+                                }
+                            },
                             .delete_session_requested => {
                                 if (current_session_id) |current_id| {
                                     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -491,9 +510,15 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                             },
                             .submit => {
                                 if (current_session_id) |id| {
-                                    const prompt = session_screen.takePrompt(&ss) catch continue;
+                                    var arena = std.heap.ArenaAllocator.init(allocator);
+                                    defer arena.deinit();
+                                    const a = arena.allocator();
+                                    const maybe = sp.getSession(a, id) catch null;
+                                    const sess = maybe orelse continue;
+                                    const projects = sp.listProjects(a) catch &.{};
+                                    const prompt = session_screen.takeSubmission(allocator, &ss, sp, sess, projects) catch continue;
                                     defer allocator.free(prompt);
-                                    if (prompt.len > 0) {
+                                    if (std.mem.trim(u8, prompt, " \t\r\n").len > 0) {
                                         const backend = pickBackend(
                                             &reg,
                                             &mock_adapter,
