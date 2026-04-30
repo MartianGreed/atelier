@@ -1576,8 +1576,9 @@ fn timelineEntries(a: std.mem.Allocator, log: []const state.LogEntry) ![]state.L
         if (isHiddenTimelineEntry(entry)) continue;
         if (entry.kind == .agent and out.items.len > 0 and out.items[out.items.len - 1].kind == .agent) {
             const last = &out.items[out.items.len - 1];
-            last.content = try std.fmt.allocPrint(a, "{s}\n{s}", .{ last.content, entry.content });
-            if (last.meta.len == 0 and entry.meta.len > 0) last.meta = entry.meta;
+            const separator = if (isInlineAgentChunk(last.meta) or isInlineAgentChunk(entry.meta)) "" else "\n";
+            last.content = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ last.content, separator, entry.content });
+            last.meta = if (entry.meta.len > 0) entry.meta else "";
             continue;
         }
         try out.append(a, entry);
@@ -1609,6 +1610,10 @@ fn isHiddenTimelineEntry(entry: state.LogEntry) bool {
     if (entry.kind == .complete) return true;
     const content = std.mem.trim(u8, entry.content, " \t\r\n");
     return std.mem.eql(u8, content, "Turn complete.") or std.mem.eql(u8, content, "Turn complete");
+}
+
+fn isInlineAgentChunk(meta: []const u8) bool {
+    return std.mem.eql(u8, meta, "stream_chunk");
 }
 
 const TimelineViewport = struct {
@@ -4986,6 +4991,21 @@ test "timelineEntries keeps separate agent turns split by user messages" {
     try std.testing.expectEqualStrings("first answer", entries[0].content);
     try std.testing.expectEqualStrings("next prompt", entries[1].content);
     try std.testing.expectEqualStrings("second answer", entries[2].content);
+}
+
+test "timelineEntries concatenates inline stream chunks without fake newlines" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const log = [_]state.LogEntry{
+        .{ .timestamp_ms = 0, .kind = .agent, .content = "Hello ", .meta = "stream_chunk" },
+        .{ .timestamp_ms = 1, .kind = .agent, .content = "world", .meta = "" },
+        .{ .timestamp_ms = 2, .kind = .agent, .content = "Next line", .meta = "" },
+    };
+    const entries = try timelineEntries(a, &log);
+
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    try std.testing.expectEqualStrings("Hello world\nNext line", entries[0].content);
 }
 
 test "timelineEntries filters turn-complete noise before grouping agents" {

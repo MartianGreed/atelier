@@ -12,6 +12,8 @@ const std = @import("std");
 const state = @import("../state.zig");
 const runner = @import("runner.zig");
 
+const inline_stream_meta = "stream_chunk";
+
 pub const Kind = enum {
     claude,
     codex,
@@ -176,7 +178,28 @@ fn buildArgv(ctx: *Ctx, argv: *std.ArrayList([]const u8)) !void {
         },
     }
 
+    try appendDefaultStreamingArgs(ctx, argv);
+
     try argv.append(ctx.gpa, ctx.prompt);
+}
+
+fn appendDefaultStreamingArgs(ctx: *Ctx, argv: *std.ArrayList([]const u8)) !void {
+    switch (ctx.kind) {
+        .claude => {
+            if (!hasFlagName(ctx.args, "--output-format")) {
+                try argv.append(ctx.gpa, "--output-format=stream-json");
+                if (!hasFlagName(ctx.args, "--include-partial-messages")) {
+                    try argv.append(ctx.gpa, "--include-partial-messages");
+                }
+            }
+        },
+        .codex => {
+            if (!hasFlagName(ctx.args, "--json")) {
+                try argv.append(ctx.gpa, "--json");
+            }
+        },
+        else => {},
+    }
 }
 
 fn hasAny(haystack: []const []const u8, needles: []const []const u8) bool {
@@ -188,10 +211,44 @@ fn hasAny(haystack: []const []const u8, needles: []const []const u8) bool {
     return false;
 }
 
+fn hasFlagName(args: []const []const u8, flag: []const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, flag)) return true;
+        if (std.mem.startsWith(u8, arg, flag) and arg.len > flag.len and arg[flag.len] == '=') return true;
+    }
+    return false;
+}
+
+const StructuredMode = enum { none, claude, codex };
+
+fn structuredModeFor(kind: Kind, args: []const []const u8) StructuredMode {
+    return switch (kind) {
+        .claude => if (!hasFlagName(args, "--output-format") or hasFlagValue(args, "--output-format", "stream-json")) .claude else .none,
+        .codex => .codex,
+        else => .none,
+    };
+}
+
+fn hasFlagValue(args: []const []const u8, flag: []const u8, value: []const u8) bool {
+    var idx: usize = 0;
+    while (idx < args.len) : (idx += 1) {
+        const arg = args[idx];
+        if (std.mem.eql(u8, arg, flag)) {
+            if (idx + 1 < args.len and std.mem.eql(u8, args[idx + 1], value)) return true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, flag) and arg.len > flag.len and arg[flag.len] == '=') {
+            if (std.mem.eql(u8, arg[flag.len + 1 ..], value)) return true;
+        }
+    }
+    return false;
+}
+
 fn streamStdout(ctx: *Ctx, stdout: std.fs.File) !void {
     var chunk: [4096]u8 = undefined;
     var pending: std.ArrayList(u8) = .empty;
     defer pending.deinit(ctx.gpa);
+    const structured = structuredModeFor(ctx.kind, ctx.args);
 
     while (true) {
         const n = stdout.read(&chunk) catch |err| switch (err) {
@@ -200,7 +257,11 @@ fn streamStdout(ctx: *Ctx, stdout: std.fs.File) !void {
         };
         if (n == 0) {
             if (pending.items.len > 0) {
-                emitLine(ctx, std.mem.trim(u8, pending.items, " \t\r\n"));
+                if (structured == .none) {
+                    emitRawChunk(ctx, std.mem.trimRight(u8, pending.items, "\r"), isInlineChunk(ctx));
+                } else {
+                    emitStructuredLine(ctx, structured, std.mem.trim(u8, pending.items, " \t\r\n"));
+                }
                 pending.clearRetainingCapacity();
             }
             return;
@@ -209,28 +270,52 @@ fn streamStdout(ctx: *Ctx, stdout: std.fs.File) !void {
         try pending.appendSlice(ctx.gpa, chunk[0..n]);
 
         while (std.mem.indexOfScalar(u8, pending.items, '\n')) |nl| {
-            const line = std.mem.trim(u8, pending.items[0..nl], " \t\r");
-            if (line.len > 0) emitLine(ctx, line);
+            if (structured == .none) {
+                const line = std.mem.trimRight(u8, pending.items[0..nl], "\r");
+                if (line.len > 0) emitRawChunk(ctx, line, false);
+            } else {
+                const line = std.mem.trim(u8, pending.items[0..nl], " \t\r");
+                if (line.len > 0) emitStructuredLine(ctx, structured, line);
+            }
             const remainder = pending.items[nl + 1 ..];
             std.mem.copyForwards(u8, pending.items[0..remainder.len], remainder);
             pending.shrinkRetainingCapacity(remainder.len);
         }
+
+        if (structured == .none and pending.items.len > 0) {
+            emitRawChunk(ctx, pending.items, true);
+            pending.clearRetainingCapacity();
+        }
     }
 }
 
-fn emitLine(ctx: *Ctx, line: []const u8) void {
+fn isInlineChunk(ctx: *Ctx) bool {
+    return switch (ctx.kind) {
+        .claude, .codex => false,
+        else => true,
+    };
+}
+
+fn emitStructuredLine(ctx: *Ctx, mode: StructuredMode, line: []const u8) void {
     if (line.len == 0) return;
     if (line[0] == '{') {
-        if (parseStreamJson(ctx.gpa, line)) |event| {
-            defer event.deinit(ctx.gpa);
-            if (event.text.len > 0) runner.appendAgentLine(ctx.sp, ctx.session_id, event.kind, event.text, event.meta);
+        if (parseStreamJson(ctx.gpa, mode, line)) |maybe_event| {
+            if (maybe_event) |event| {
+                defer event.deinit(ctx.gpa);
+                if (event.text.len > 0) runner.appendAgentLine(ctx.sp, ctx.session_id, event.kind, event.text, event.meta);
+            }
             return;
         } else |_| {}
     }
 
-    const copy = ctx.gpa.dupe(u8, line) catch return;
+    emitRawChunk(ctx, line, false);
+}
+
+fn emitRawChunk(ctx: *Ctx, chunk: []const u8, is_inline: bool) void {
+    if (chunk.len == 0) return;
+    const copy = ctx.gpa.dupe(u8, chunk) catch return;
     defer ctx.gpa.free(copy);
-    runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, copy, "");
+    runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, copy, if (is_inline) inline_stream_meta else "");
 }
 
 const StreamEvent = struct {
@@ -244,12 +329,134 @@ const StreamEvent = struct {
     }
 };
 
-fn parseStreamJson(gpa: std.mem.Allocator, line: []const u8) !StreamEvent {
+fn parseStreamJson(gpa: std.mem.Allocator, mode: StructuredMode, line: []const u8) !?StreamEvent {
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
     defer parsed.deinit();
     const root = parsed.value;
     if (root != .object) return error.NotAnObject;
 
+    return switch (mode) {
+        .claude => try parseClaudeStreamEvent(gpa, root),
+        .codex => try parseCodexStreamEvent(gpa, root),
+        .none => try parseGenericStreamEvent(gpa, root),
+    };
+}
+
+fn parseClaudeStreamEvent(gpa: std.mem.Allocator, root: std.json.Value) !?StreamEvent {
+    const type_s = root.object.get("type") orelse return error.NoType;
+    if (type_s != .string) return error.BadType;
+
+    if (std.mem.eql(u8, type_s.string, "content_block_delta")) {
+        if (root.object.get("delta")) |delta| {
+            if (delta == .object) {
+                if (delta.object.get("type")) |delta_type| {
+                    if (delta_type == .string and std.mem.eql(u8, delta_type.string, "text_delta")) {
+                        if (delta.object.get("text")) |text| {
+                            if (text == .string and text.string.len > 0) {
+                                return makeEvent(gpa, .agent, text.string, inline_stream_meta);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    if (std.mem.eql(u8, type_s.string, "thinking") or std.mem.eql(u8, type_s.string, "reasoning")) {
+        const text = extractText(root) orelse return null;
+        return makeEvent(gpa, .reasoning, text, type_s.string);
+    }
+
+    if (std.mem.startsWith(u8, type_s.string, "tool_") or
+        std.mem.eql(u8, type_s.string, "tool_use") or
+        std.mem.eql(u8, type_s.string, "tool_result"))
+    {
+        const text = extractText(root) orelse return null;
+        return makeEvent(gpa, .tool, text, type_s.string);
+    }
+
+    if (std.mem.eql(u8, type_s.string, "assistant") or
+        std.mem.eql(u8, type_s.string, "message") or
+        std.mem.eql(u8, type_s.string, "message_start") or
+        std.mem.eql(u8, type_s.string, "message_stop") or
+        std.mem.eql(u8, type_s.string, "content_block_start") or
+        std.mem.eql(u8, type_s.string, "content_block_stop") or
+        std.mem.eql(u8, type_s.string, "result") or
+        std.mem.eql(u8, type_s.string, "system") or
+        std.mem.eql(u8, type_s.string, "init"))
+    {
+        return null;
+    }
+
+    const text = extractText(root) orelse return null;
+    return makeEvent(gpa, .agent, text, type_s.string);
+}
+
+fn parseCodexStreamEvent(gpa: std.mem.Allocator, root: std.json.Value) !?StreamEvent {
+    if (root.object.get("method")) |method| {
+        if (method != .string) return error.BadType;
+        return parseCodexMethodEvent(gpa, method.string, root.object.get("params"));
+    }
+
+    if (root.object.get("msg")) |msg| {
+        if (msg != .object) return error.BadType;
+        return parseCodexMsgEvent(gpa, msg);
+    }
+
+    if (root.object.get("type")) |type_v| {
+        if (type_v != .string) return error.BadType;
+        if (std.mem.eql(u8, type_v.string, "TurnComplete")) return null;
+        const text = extractText(root) orelse return null;
+        return makeEvent(gpa, .agent, text, type_v.string);
+    }
+
+    return error.NoType;
+}
+
+fn parseCodexMethodEvent(gpa: std.mem.Allocator, method: []const u8, maybe_params: ?std.json.Value) !?StreamEvent {
+    if (std.mem.eql(u8, method, "item/agentMessage/delta")) {
+        const params = maybe_params orelse return null;
+        if (params != .object) return error.BadType;
+        if (params.object.get("delta")) |delta| {
+            if (delta == .string and delta.string.len > 0) {
+                return makeEvent(gpa, .agent, delta.string, inline_stream_meta);
+            }
+        }
+        return null;
+    }
+
+    if (std.mem.eql(u8, method, "turn/completed") or
+        std.mem.eql(u8, method, "item/completed") or
+        std.mem.eql(u8, method, "turn/started") or
+        std.mem.eql(u8, method, "item/started"))
+    {
+        return null;
+    }
+
+    return null;
+}
+
+fn parseCodexMsgEvent(gpa: std.mem.Allocator, msg: std.json.Value) !?StreamEvent {
+    const type_v = msg.object.get("type") orelse return error.NoType;
+    if (type_v != .string) return error.BadType;
+    const type_s = type_v.string;
+
+    if (std.mem.eql(u8, type_s, "turn_complete")) return null;
+    if (std.mem.eql(u8, type_s, "text")) {
+        if (msg.object.get("content")) |content| {
+            if (content == .string and content.string.len > 0) {
+                return makeEvent(gpa, .agent, content.string, inline_stream_meta);
+            }
+        }
+        return null;
+    }
+
+    const text = extractText(msg) orelse return null;
+    return makeEvent(gpa, .agent, text, type_s);
+}
+
+fn parseGenericStreamEvent(gpa: std.mem.Allocator, root: std.json.Value) !?StreamEvent {
     const type_val = root.object.get("type") orelse return error.NoType;
     if (type_val != .string) return error.BadType;
     const type_s = type_val.string;
@@ -262,15 +469,21 @@ fn parseStreamJson(gpa: std.mem.Allocator, line: []const u8) !StreamEvent {
         else if (std.mem.startsWith(u8, type_s, "tool_") or std.mem.eql(u8, type_s, "tool_use") or std.mem.eql(u8, type_s, "tool_result"))
             .tool
         else if (std.mem.eql(u8, type_s, "result") or std.mem.eql(u8, type_s, "end") or std.mem.eql(u8, type_s, "turn_end") or std.mem.eql(u8, type_s, "agent_end"))
-            .complete
+            return null
         else
             .agent;
 
-    const text = extractText(root) orelse return error.NoText;
+    const text = extractText(root) orelse return null;
+    const meta = if (std.mem.eql(u8, type_s, "message_update")) inline_stream_meta else type_s;
+    return makeEvent(gpa, kind, text, meta);
+}
+
+fn makeEvent(gpa: std.mem.Allocator, kind: state.LogKind, text: []const u8, meta: []const u8) !?StreamEvent {
+    if (text.len == 0) return null;
     return .{
         .kind = kind,
         .text = try gpa.dupe(u8, text),
-        .meta = try gpa.dupe(u8, type_s),
+        .meta = try gpa.dupe(u8, meta),
     };
 }
 
@@ -293,4 +506,91 @@ fn extractText(v: std.json.Value) ?[]const u8 {
     };
     if (v.object.get("toolName")) |name| if (name == .string) return name.string;
     return null;
+}
+
+test "buildArgv adds claude streaming defaults once" {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const a = gpa.allocator();
+
+    var ctx = Ctx{
+        .gpa = a,
+        .sp = undefined,
+        .session_id = try a.dupe(u8, "s1"),
+        .kind = .claude,
+        .bin = try a.dupe(u8, "claude"),
+        .args = try a.alloc([]u8, 0),
+        .prompt = try a.dupe(u8, "hello"),
+    };
+    defer {
+        a.free(ctx.session_id);
+        a.free(ctx.bin);
+        a.free(ctx.args);
+        a.free(ctx.prompt);
+    }
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(a);
+    try buildArgv(&ctx, &argv);
+
+    try std.testing.expect(hasAny(argv.items, &.{"--output-format=stream-json"}));
+    try std.testing.expect(hasAny(argv.items, &.{"--include-partial-messages"}));
+}
+
+test "buildArgv adds codex json mode once" {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const a = gpa.allocator();
+
+    var ctx = Ctx{
+        .gpa = a,
+        .sp = undefined,
+        .session_id = try a.dupe(u8, "s1"),
+        .kind = .codex,
+        .bin = try a.dupe(u8, "codex"),
+        .args = try a.alloc([]u8, 0),
+        .prompt = try a.dupe(u8, "hello"),
+    };
+    defer {
+        a.free(ctx.session_id);
+        a.free(ctx.bin);
+        a.free(ctx.args);
+        a.free(ctx.prompt);
+    }
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(a);
+    try buildArgv(&ctx, &argv);
+
+    try std.testing.expect(hasAny(argv.items, &.{"--json"}));
+}
+
+test "parseStreamJson handles claude text deltas" {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const a = gpa.allocator();
+
+    const event = (try parseStreamJson(a, .claude,
+        \\{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello"}}
+    )).?;
+    defer event.deinit(a);
+
+    try std.testing.expectEqual(state.LogKind.agent, event.kind);
+    try std.testing.expectEqualStrings("Hello", event.text);
+    try std.testing.expectEqualStrings(inline_stream_meta, event.meta);
+}
+
+test "parseStreamJson handles codex delta notifications" {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const a = gpa.allocator();
+
+    const event = (try parseStreamJson(a, .codex,
+        \\{"method":"item/agentMessage/delta","params":{"itemId":"msg_1","delta":"Running"}}
+    )).?;
+    defer event.deinit(a);
+
+    try std.testing.expectEqual(state.LogKind.agent, event.kind);
+    try std.testing.expectEqualStrings("Running", event.text);
+    try std.testing.expectEqualStrings(inline_stream_meta, event.meta);
 }
