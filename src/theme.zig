@@ -23,6 +23,10 @@ pub const Palette = struct {
     new_badge: Color,
     terminal_bg: Color,
     terminal_border: Color,
+    code_bg: Color,
+    inline_code_bg: Color,
+    quote_bg: Color,
+    quote_border: Color,
 };
 
 pub const default: Palette = .{
@@ -42,6 +46,10 @@ pub const default: Palette = .{
     .new_badge = rgb(0xFB, 0xBF, 0x24),
     .terminal_bg = rgb(0x05, 0x05, 0x08),
     .terminal_border = rgb(0x1A, 0x1A, 0x22),
+    .code_bg = rgb(0x0B, 0x0C, 0x11),
+    .inline_code_bg = rgb(0x22, 0x25, 0x2E),
+    .quote_bg = rgb(0x12, 0x14, 0x18),
+    .quote_border = rgb(0x4B, 0x55, 0x63),
 };
 
 pub const Glyphs = struct {

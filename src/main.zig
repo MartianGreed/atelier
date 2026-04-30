@@ -444,6 +444,25 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                         }
                     },
                     .session => {
+                        if (ss.mode == .insert and key.matches(vaxis.Key.escape, .{}) and currentSessionBusy(allocator, sp, current_session_id, pending_turn)) {
+                            const canceled = cancelActiveTurn(
+                                sp,
+                                current_session_id,
+                                allocator,
+                                &pending_turn,
+                                &claude_a,
+                                &codex_a,
+                                &opencode_a,
+                                &pi_a,
+                            );
+                            if (canceled) {
+                                setToast(&toast_text, &toast_until_ms, toast_ms, "Agent request canceled");
+                            } else {
+                                setToast(&toast_text, &toast_until_ms, toast_ms, "No active request to cancel");
+                            }
+                            break :key_handled;
+                        }
+
                         const r = session_screen.handleKey(&ss, key, cfg) catch continue;
                         switch (r) {
                             .none => {},
@@ -1062,6 +1081,50 @@ fn dispatchTurnMain(ctx: *DispatchTurn) void {
         std.log.warn("agent run failed: {s}", .{@errorName(err)});
         runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "(failed to start backend)", @errorName(err));
     };
+}
+
+fn currentSessionBusy(
+    gpa: std.mem.Allocator,
+    sp: state.StateProvider,
+    current_session_id: ?[]const u8,
+    pending_turn: ?PendingTurn,
+) bool {
+    const id = current_session_id orelse return false;
+    if (pending_turn) |turn| {
+        if (std.mem.eql(u8, turn.session_id, id)) return true;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const sess = sp.getSession(arena.allocator(), id) catch null orelse return false;
+    return session_screen.sessionBusy(sess.log);
+}
+
+fn cancelActiveTurn(
+    sp: state.StateProvider,
+    current_session_id: ?[]const u8,
+    gpa: std.mem.Allocator,
+    pending_turn: *?PendingTurn,
+    claude_a: *cli_adapter.Adapter,
+    codex_a: *cli_adapter.Adapter,
+    opencode_a: *cli_adapter.Adapter,
+    pi_a: *cli_adapter.Adapter,
+) bool {
+    const id = current_session_id orelse return false;
+    if (pending_turn.*) |turn| {
+        if (std.mem.eql(u8, turn.session_id, id)) {
+            clearPendingTurn(gpa, pending_turn);
+            runner.appendAgentLine(sp, id, .complete, "Turn canceled.", "canceled");
+            return true;
+        }
+    }
+
+    var canceled = false;
+    canceled = claude_a.cancelSession(id) or canceled;
+    canceled = codex_a.cancelSession(id) or canceled;
+    canceled = opencode_a.cancelSession(id) or canceled;
+    canceled = pi_a.cancelSession(id) or canceled;
+    return canceled;
 }
 
 fn startPendingTurn(

@@ -806,7 +806,7 @@ pub fn render(
         .y_off = @intCast(layout.footer_y),
         .height = layout.footer_h,
     });
-    try drawFooter(a, footer, p, cfg, s.focus, s.mode);
+    try drawFooter(a, footer, p, cfg, s.focus, s.mode, busy);
 
     try drawContent(a, root, layout, p, s, session, projects, sessions, busy, tick_phase);
 
@@ -929,7 +929,7 @@ fn drawTopbar(_: std.mem.Allocator, bar: vaxis.Window, p: theme.Palette, session
     widgets.hline(bar, bar.height - 1, p.border, p.surface);
 }
 
-fn drawFooter(a: std.mem.Allocator, foot: vaxis.Window, p: theme.Palette, cfg: *const config.Config, focus: Focus, mode: Mode) !void {
+fn drawFooter(a: std.mem.Allocator, foot: vaxis.Window, p: theme.Palette, cfg: *const config.Config, focus: Focus, mode: Mode, busy: bool) !void {
     widgets.fillBg(foot, p.surface);
     widgets.hline(foot, 0, p.border, p.surface);
 
@@ -937,7 +937,10 @@ fn drawFooter(a: std.mem.Allocator, foot: vaxis.Window, p: theme.Palette, cfg: *
     const left_text = if (mode == .normal and focus == .sidebar)
         try std.fmt.allocPrint(a, "[/] search    [j/k] agents    [enter] open    [a] new agent    [d] delete    [i] insert", .{})
     else switch (mode) {
-        .insert => try std.fmt.allocPrint(a, "[esc] normal    [ctrl+c] normal    [enter] run    [ctrl+u/d] scroll", .{}),
+        .insert => if (busy)
+            try std.fmt.allocPrint(a, "[esc] cancel request    [ctrl+c] normal    [enter] run    [ctrl+u/d] scroll", .{})
+        else
+            try std.fmt.allocPrint(a, "[esc] normal    [ctrl+c] normal    [enter] run    [ctrl+u/d] scroll", .{}),
         .normal => switch (focus) {
             .sidebar => try std.fmt.allocPrint(a, "[enter] open/toggle    [i] insert    [p] prompt    [t] timeline    [esc] back", .{}),
             else => blk: {
@@ -1940,6 +1943,7 @@ const MarkdownKind = enum {
     heading2,
     heading3,
     list,
+    quote,
     table_header,
     table_rule,
     table,
@@ -1997,18 +2001,29 @@ fn renderMarkdownLines(a: std.mem.Allocator, text: []const u8, width: u16) ![]Ma
         const trimmed = std.mem.trim(u8, line, " \t");
 
         if (std.mem.startsWith(u8, trimmed, "```")) {
+            if (!in_code) {
+                try appendBlockGap(a, &out);
+            }
             in_code = !in_code;
+            if (!in_code) {
+                try appendBlankMarkdownLine(a, &out);
+            }
             idx += 1;
             continue;
         }
 
         if (in_code) {
-            try appendWrappedMarkdownLine(a, &out, line, .code, safe_w, 0, true);
+            try appendWrappedMarkdownLine(a, &out, line, .code, safe_w -| 2, 4, true);
             idx += 1;
             continue;
         }
 
+        const table_start = out.items.len;
         if (try appendMarkdownTable(a, &out, source_lines.items, idx, safe_w)) |consumed| {
+            out.shrinkRetainingCapacity(table_start);
+            try appendBlockGap(a, &out);
+            _ = try appendMarkdownTable(a, &out, source_lines.items, idx, safe_w);
+            try appendBlankMarkdownLine(a, &out);
             idx += consumed;
             continue;
         }
@@ -2020,38 +2035,69 @@ fn renderMarkdownLines(a: std.mem.Allocator, text: []const u8, width: u16) ![]Ma
         }
 
         if (isMarkdownRule(trimmed)) {
+            try appendBlockGap(a, &out);
             try out.append(a, .{ .text = try repeatText(a, "─", safe_w), .kind = .rule });
+            try appendBlankMarkdownLine(a, &out);
             idx += 1;
             continue;
         }
 
         if (markdownHeading(trimmed)) |heading| {
-            if (out.items.len > 0 and out.items[out.items.len - 1].kind != .blank) {
+            try appendBlockGap(a, &out);
+            try appendWrappedMarkdownLine(a, &out, heading.text, heading.kind, safe_w, 0, false);
+            try appendBlankMarkdownLine(a, &out);
+            idx += 1;
+            continue;
+        }
+
+        if (markdownQuote(trimmed)) |quoted| {
+            if (out.items.len > 0 and out.items[out.items.len - 1].kind != .quote) {
+                try appendBlockGap(a, &out);
+            }
+            try appendWrappedMarkdownLine(a, &out, quoted, .quote, safe_w -| 3, 2, false);
+            if (idx + 1 >= source_lines.items.len or markdownQuote(std.mem.trim(u8, source_lines.items[idx + 1], " \t")) == null) {
                 try appendBlankMarkdownLine(a, &out);
             }
-            const cleaned = try cleanInlineMarkdown(a, heading.text);
-            try appendWrappedMarkdownLine(a, &out, cleaned, heading.kind, safe_w, 0, false);
             idx += 1;
             continue;
         }
 
         if (markdownBullet(trimmed)) |body| {
-            const cleaned = try cleanInlineMarkdown(a, body);
-            const rendered = try std.fmt.allocPrint(a, "• {s}", .{cleaned});
+            if (out.items.len > 0 and out.items[out.items.len - 1].kind != .list) {
+                try appendBlockGap(a, &out);
+            }
+            const rendered = try std.fmt.allocPrint(a, "• {s}", .{body});
             try appendWrappedMarkdownLine(a, &out, rendered, .list, safe_w, 2, false);
+            if (idx + 1 >= source_lines.items.len) {
+                try appendBlankMarkdownLine(a, &out);
+            } else {
+                const next_trimmed = std.mem.trim(u8, source_lines.items[idx + 1], " \t");
+                if (markdownBullet(next_trimmed) == null and markdownNumbered(next_trimmed) == null) {
+                    try appendBlankMarkdownLine(a, &out);
+                }
+            }
             idx += 1;
             continue;
         }
 
         if (markdownNumbered(trimmed)) |numbered| {
-            const cleaned = try cleanInlineMarkdown(a, numbered);
-            try appendWrappedMarkdownLine(a, &out, cleaned, .list, safe_w, 3, false);
+            if (out.items.len > 0 and out.items[out.items.len - 1].kind != .list) {
+                try appendBlockGap(a, &out);
+            }
+            try appendWrappedMarkdownLine(a, &out, numbered, .list, safe_w, 3, false);
+            if (idx + 1 >= source_lines.items.len) {
+                try appendBlankMarkdownLine(a, &out);
+            } else {
+                const next_trimmed = std.mem.trim(u8, source_lines.items[idx + 1], " \t");
+                if (markdownBullet(next_trimmed) == null and markdownNumbered(next_trimmed) == null) {
+                    try appendBlankMarkdownLine(a, &out);
+                }
+            }
             idx += 1;
             continue;
         }
 
-        const cleaned = try cleanInlineMarkdown(a, line);
-        try appendWrappedMarkdownLine(a, &out, cleaned, .normal, safe_w, 0, false);
+        try appendWrappedMarkdownLine(a, &out, line, .normal, safe_w, 0, false);
         idx += 1;
     }
 
@@ -2060,6 +2106,13 @@ fn renderMarkdownLines(a: std.mem.Allocator, text: []const u8, width: u16) ![]Ma
     }
     trimTrailingBlankMarkdownLines(&out);
     return out.toOwnedSlice(a);
+}
+
+fn appendBlockGap(a: std.mem.Allocator, out: *std.ArrayList(MarkdownLine)) !void {
+    if (out.items.len == 0) return;
+    if (out.items[out.items.len - 1].kind != .blank) {
+        try appendBlankMarkdownLine(a, out);
+    }
 }
 
 fn renderLiteralLines(a: std.mem.Allocator, text: []const u8, width: u16) ![]MarkdownLine {
@@ -2385,6 +2438,11 @@ fn markdownNumbered(trimmed: []const u8) ?[]const u8 {
     return trimmed;
 }
 
+fn markdownQuote(trimmed: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, trimmed, ">")) return null;
+    return std.mem.trimLeft(u8, trimmed[1..], " \t");
+}
+
 fn isMarkdownRule(trimmed: []const u8) bool {
     if (trimmed.len < 3) return false;
     for (trimmed) |c| {
@@ -2401,8 +2459,8 @@ fn cleanInlineMarkdown(a: std.mem.Allocator, text: []const u8) ![]const u8 {
             i += 2;
             continue;
         }
-        if (text[i] == '`') {
-            i += 1;
+        if (i + 1 < text.len and text[i] == '_' and text[i + 1] == '_') {
+            i += 2;
             continue;
         }
         try out.append(a, text[i]);
@@ -2446,17 +2504,24 @@ fn drawMarkdownLinesFrom(
     }) {
         const line = lines[idx];
         const style = markdownStyle(p, visual, base_style, line.kind);
-        if (line.kind == .code) fillMarkdownRow(win, local_row, style.bg);
+        if (line.kind == .code or line.kind == .quote) fillMarkdownRow(win, local_row, style.bg);
         if (line.kind == .table or line.kind == .table_header) {
-            drawTableMarkdownLine(win, local_row, line.text, style, .{ .fg = p.border, .bg = visual.card_bg });
+            drawTableMarkdownLine(win, local_row, line.text, style, .{ .fg = p.border, .bg = visual.card_bg }, p, visual);
         } else {
-            const seg = [_]vaxis.Segment{.{ .text = line.text, .style = style }};
-            widgets.printLeft(win, local_row, 0, &seg);
+            drawStyledMarkdownLine(win, local_row, line.text, line.kind, style, p, visual);
         }
     }
 }
 
-fn drawTableMarkdownLine(win: vaxis.Window, row: u16, text: []const u8, text_style: vaxis.Cell.Style, border_style: vaxis.Cell.Style) void {
+fn drawTableMarkdownLine(
+    win: vaxis.Window,
+    row: u16,
+    text: []const u8,
+    text_style: vaxis.Cell.Style,
+    border_style: vaxis.Cell.Style,
+    p: theme.Palette,
+    visual: TimelineVisual,
+) void {
     var col: u16 = 0;
     var start: usize = 0;
     var i: usize = 0;
@@ -2466,9 +2531,7 @@ fn drawTableMarkdownLine(win: vaxis.Window, row: u16, text: []const u8, text_sty
             continue;
         }
         if (start < i) {
-            const seg = [_]vaxis.Segment{.{ .text = text[start..i], .style = text_style }};
-            widgets.printLeft(win, row, col, &seg);
-            col +|= cellWidth(text[start..i]);
+            col +|= drawStyledMarkdownInline(win, row, col, text[start..i], text_style, p, visual, .table);
         }
         const sep = [_]vaxis.Segment{.{ .text = "│", .style = border_style }};
         widgets.printLeft(win, row, col, &sep);
@@ -2477,14 +2540,148 @@ fn drawTableMarkdownLine(win: vaxis.Window, row: u16, text: []const u8, text_sty
         start = i;
     }
     if (start < text.len) {
-        const seg = [_]vaxis.Segment{.{ .text = text[start..], .style = text_style }};
-        widgets.printLeft(win, row, col, &seg);
+        _ = drawStyledMarkdownInline(win, row, col, text[start..], text_style, p, visual, .table);
     }
+}
+
+fn drawStyledMarkdownLine(
+    win: vaxis.Window,
+    row: u16,
+    text: []const u8,
+    kind: MarkdownKind,
+    style: vaxis.Cell.Style,
+    p: theme.Palette,
+    visual: TimelineVisual,
+) void {
+    var start_col: u16 = 0;
+    switch (kind) {
+        .code => {
+            const accent = [_]vaxis.Segment{.{ .text = "▍", .style = .{ .fg = visual.dot, .bg = p.code_bg } }};
+            widgets.printLeft(win, row, 0, &accent);
+            start_col = 2;
+        },
+        .quote => {
+            const accent = [_]vaxis.Segment{
+                .{ .text = "▎", .style = .{ .fg = p.quote_border, .bg = p.quote_bg } },
+                .{ .text = " ", .style = .{ .bg = p.quote_bg } },
+            };
+            widgets.printLeft(win, row, 0, &accent);
+            start_col = 2;
+        },
+        else => {},
+    }
+    _ = drawStyledMarkdownInline(win, row, start_col, text, style, p, visual, kind);
+}
+
+fn drawStyledMarkdownInline(
+    win: vaxis.Window,
+    row: u16,
+    start_col: u16,
+    text: []const u8,
+    base_style: vaxis.Cell.Style,
+    p: theme.Palette,
+    visual: TimelineVisual,
+    kind: MarkdownKind,
+) u16 {
+    var col = start_col;
+    var i: usize = 0;
+    while (i < text.len and col < win.width) {
+        if (text[i] == '`') {
+            if (std.mem.indexOfScalarPos(u8, text, i + 1, '`')) |end| {
+                const span = text[i + 1 .. end];
+                const code_style: vaxis.Cell.Style = .{
+                    .fg = p.text,
+                    .bg = p.inline_code_bg,
+                    .bold = true,
+                };
+                const segs = [_]vaxis.Segment{
+                    .{ .text = " ", .style = code_style },
+                    .{ .text = span, .style = code_style },
+                    .{ .text = " ", .style = code_style },
+                };
+                widgets.printLeft(win, row, col, &segs);
+                col +|= cellWidth(span) + 2;
+                i = end + 1;
+                continue;
+            }
+        }
+        if (i + 1 < text.len and text[i] == '*' and text[i + 1] == '*') {
+            if (std.mem.indexOfPos(u8, text, i + 2, "**")) |end| {
+                const span = text[i + 2 .. end];
+                const seg = [_]vaxis.Segment{.{ .text = span, .style = withBold(base_style) }};
+                widgets.printLeft(win, row, col, &seg);
+                col +|= cellWidth(span);
+                i = end + 2;
+                continue;
+            }
+        }
+        if (i + 1 < text.len and text[i] == '_' and text[i + 1] == '_') {
+            if (std.mem.indexOfPos(u8, text, i + 2, "__")) |end| {
+                const span = text[i + 2 .. end];
+                const seg = [_]vaxis.Segment{.{ .text = span, .style = withBold(base_style) }};
+                widgets.printLeft(win, row, col, &seg);
+                col +|= cellWidth(span);
+                i = end + 2;
+                continue;
+            }
+        }
+        if (text[i] == '*') {
+            if (std.mem.indexOfScalarPos(u8, text, i + 1, '*')) |end| {
+                const span = text[i + 1 .. end];
+                const seg = [_]vaxis.Segment{.{ .text = span, .style = withItalic(base_style, visual.italic or kind == .quote) }};
+                widgets.printLeft(win, row, col, &seg);
+                col +|= cellWidth(span);
+                i = end + 1;
+                continue;
+            }
+        }
+        const next_marker = nextInlineMarker(text, i) orelse text.len;
+        if (next_marker == i) {
+            const literal = [_]vaxis.Segment{.{ .text = text[i .. i + 1], .style = base_style }};
+            widgets.printLeft(win, row, col, &literal);
+            col +|= 1;
+            i += 1;
+            continue;
+        }
+        const span = text[i..next_marker];
+        const seg = [_]vaxis.Segment{.{ .text = span, .style = base_style }};
+        widgets.printLeft(win, row, col, &seg);
+        col +|= cellWidth(span);
+        i = next_marker;
+    }
+    return col - start_col;
+}
+
+fn nextInlineMarker(text: []const u8, start: usize) ?usize {
+    var best: ?usize = null;
+    for ([_]u8{ '`', '*', '_' }) |needle| {
+        if (std.mem.indexOfScalarPos(u8, text, start, needle)) |idx| {
+            if (best == null or idx < best.?) best = idx;
+        }
+    }
+    return best;
+}
+
+fn withBold(style: vaxis.Cell.Style) vaxis.Cell.Style {
+    var out = style;
+    out.bold = true;
+    return out;
+}
+
+fn withItalic(style: vaxis.Cell.Style, italic: bool) vaxis.Cell.Style {
+    var out = style;
+    out.italic = italic;
+    return out;
 }
 
 fn markdownStyle(p: theme.Palette, visual: TimelineVisual, base: vaxis.Cell.Style, kind: MarkdownKind) vaxis.Cell.Style {
     return switch (kind) {
-        .heading1, .heading2 => .{
+        .heading1 => .{
+            .fg = p.text,
+            .bg = visual.card_bg,
+            .bold = true,
+        },
+        .heading2 => .{
             .fg = p.text,
             .bg = visual.card_bg,
             .bold = true,
@@ -2493,6 +2690,11 @@ fn markdownStyle(p: theme.Palette, visual: TimelineVisual, base: vaxis.Cell.Styl
             .fg = visual.label_fg,
             .bg = visual.card_bg,
             .bold = true,
+        },
+        .quote => .{
+            .fg = p.muted,
+            .bg = p.quote_bg,
+            .italic = true,
         },
         .list, .table => .{
             .fg = visual.body_fg,
@@ -2511,7 +2713,7 @@ fn markdownStyle(p: theme.Palette, visual: TimelineVisual, base: vaxis.Cell.Styl
         },
         .code => .{
             .fg = p.text,
-            .bg = p.bg,
+            .bg = p.code_bg,
         },
         .rule => .{
             .fg = p.border,
@@ -4766,11 +4968,34 @@ test "renderMarkdownLines formats headings lists and inline markers" {
         \\- **3 screens**: `Dashboard` and Session
     , 80);
 
-    try std.testing.expectEqual(@as(usize, 2), lines.len);
+    try std.testing.expectEqual(@as(usize, 3), lines.len);
     try std.testing.expectEqual(.heading2, lines[0].kind);
-    try std.testing.expectEqual(.list, lines[1].kind);
+    try std.testing.expectEqual(.blank, lines[1].kind);
+    try std.testing.expectEqual(.list, lines[2].kind);
     try std.testing.expectEqualStrings("Atelier", lines[0].text);
-    try std.testing.expectEqualStrings("• 3 screens: Dashboard and Session", lines[1].text);
+    try std.testing.expectEqualStrings("• **3 screens**: `Dashboard` and Session", lines[2].text);
+}
+
+test "renderMarkdownLines separates headings from surrounding prose" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lines = try renderMarkdownLines(a,
+        \\First line of prose
+        \\
+        \\## Section
+        \\Second line of prose
+    , 80);
+
+    try std.testing.expectEqual(@as(usize, 5), lines.len);
+    try std.testing.expectEqual(.normal, lines[0].kind);
+    try std.testing.expectEqual(.blank, lines[1].kind);
+    try std.testing.expectEqual(.heading2, lines[2].kind);
+    try std.testing.expectEqual(.blank, lines[3].kind);
+    try std.testing.expectEqual(.normal, lines[4].kind);
+    try std.testing.expectEqualStrings("First line of prose", lines[0].text);
+    try std.testing.expectEqualStrings("Second line of prose", lines[4].text);
 }
 
 test "renderMarkdownLines preserves fenced code indentation" {
@@ -4787,6 +5012,27 @@ test "renderMarkdownLines preserves fenced code indentation" {
     try std.testing.expectEqual(@as(usize, 1), lines.len);
     try std.testing.expectEqual(.code, lines[0].kind);
     try std.testing.expectEqualStrings("    const x = 1;", lines[0].text);
+}
+
+test "renderMarkdownLines adds spacing around fenced code blocks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lines = try renderMarkdownLines(a,
+        \\Before code
+        \\```zig
+        \\const x = 1;
+        \\```
+        \\After code
+    , 80);
+
+    try std.testing.expectEqual(@as(usize, 5), lines.len);
+    try std.testing.expectEqual(.normal, lines[0].kind);
+    try std.testing.expectEqual(.blank, lines[1].kind);
+    try std.testing.expectEqual(.code, lines[2].kind);
+    try std.testing.expectEqual(.blank, lines[3].kind);
+    try std.testing.expectEqual(.normal, lines[4].kind);
 }
 
 test "renderMarkdownLines formats markdown tables" {
@@ -4838,10 +5084,26 @@ test "renderMarkdownLines cleans inline markers inside table cells" {
     , 80);
 
     try std.testing.expectEqual(@as(usize, 3), lines.len);
-    try std.testing.expect(std.mem.indexOf(u8, lines[2].text, "`") == null);
     try std.testing.expect(std.mem.indexOf(u8, lines[2].text, "**") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[2].text, "`main.zig`") != null);
     try std.testing.expect(std.mem.indexOf(u8, lines[2].text, "main.zig") != null);
     try std.testing.expect(std.mem.indexOf(u8, lines[2].text, "Entry point") != null);
+}
+
+test "renderMarkdownLines formats block quotes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lines = try renderMarkdownLines(a,
+        \\> Use `zig build`
+        \\> before shipping.
+    , 80);
+
+    try std.testing.expectEqual(@as(usize, 2), lines.len);
+    try std.testing.expectEqual(.quote, lines[0].kind);
+    try std.testing.expectEqual(.quote, lines[1].kind);
+    try std.testing.expectEqualStrings("Use `zig build`", lines[0].text);
 }
 
 test "renderMarkdownLines clips wide tables to available width" {

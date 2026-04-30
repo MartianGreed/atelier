@@ -9,6 +9,7 @@
 //! - pi:       `pi --print <prompt>`
 
 const std = @import("std");
+const builtin = @import("builtin");
 const state = @import("../state.zig");
 const runner = @import("runner.zig");
 
@@ -32,14 +33,66 @@ pub const Kind = enum {
     }
 };
 
+const ActiveProcess = struct {
+    id: std.process.Child.Id,
+    cancelled: bool = false,
+};
+
 pub const Adapter = struct {
     gpa: std.mem.Allocator,
     kind: Kind,
     bin: []const u8,
     extra_args: []const []const u8,
+    active_mutex: std.Thread.Mutex = .{},
+    active: std.StringHashMap(ActiveProcess),
 
     pub fn init(gpa: std.mem.Allocator, kind: Kind, bin: []const u8, extra_args: []const []const u8) Adapter {
-        return .{ .gpa = gpa, .kind = kind, .bin = bin, .extra_args = extra_args };
+        return .{ .gpa = gpa, .kind = kind, .bin = bin, .extra_args = extra_args, .active = std.StringHashMap(ActiveProcess).init(gpa) };
+    }
+
+    pub fn deinit(self: *Adapter) void {
+        self.active_mutex.lock();
+        defer self.active_mutex.unlock();
+        var it = self.active.iterator();
+        while (it.next()) |e| self.gpa.free(e.key_ptr.*);
+        self.active.deinit();
+    }
+
+    pub fn cancelSession(self: *Adapter, session_id: []const u8) bool {
+        self.active_mutex.lock();
+        defer self.active_mutex.unlock();
+        const e = self.active.getEntry(session_id) orelse return false;
+        e.value_ptr.cancelled = true;
+        signalTerminate(e.value_ptr.id) catch |err| {
+            std.log.warn("{s}: failed to cancel child: {s}", .{ @tagName(self.kind), @errorName(err) });
+        };
+        return true;
+    }
+
+    fn registerActive(self: *Adapter, session_id: []const u8, id: std.process.Child.Id) !void {
+        self.active_mutex.lock();
+        defer self.active_mutex.unlock();
+        if (self.active.getEntry(session_id)) |e| {
+            e.value_ptr.* = .{ .id = id };
+            return;
+        }
+        const key = try self.gpa.dupe(u8, session_id);
+        try self.active.put(key, .{ .id = id });
+    }
+
+    fn isCancelled(self: *Adapter, session_id: []const u8) bool {
+        self.active_mutex.lock();
+        defer self.active_mutex.unlock();
+        const e = self.active.getEntry(session_id) orelse return false;
+        return e.value_ptr.cancelled;
+    }
+
+    fn unregisterActive(self: *Adapter, session_id: []const u8) bool {
+        self.active_mutex.lock();
+        defer self.active_mutex.unlock();
+        const kv = self.active.fetchRemove(session_id) orelse return false;
+        defer self.gpa.free(kv.key);
+        return kv.value.cancelled;
     }
 
     pub fn backend(self: *Adapter) runner.Backend {
@@ -67,6 +120,7 @@ pub const Adapter = struct {
         var ctx = try self.gpa.create(Ctx);
         ctx.* = .{
             .gpa = self.gpa,
+            .adapter = self,
             .sp = sp,
             .session_id = try self.gpa.dupe(u8, session_id),
             .kind = self.kind,
@@ -85,6 +139,7 @@ pub const Adapter = struct {
 
 const Ctx = struct {
     gpa: std.mem.Allocator,
+    adapter: *Adapter,
     sp: state.StateProvider,
     session_id: []u8,
     kind: Kind,
@@ -132,6 +187,11 @@ fn workerMain(ctx: *Ctx) void {
         return;
     };
     errdefer _ = child.kill() catch {};
+    ctx.adapter.registerActive(ctx.session_id, child.id) catch |err| {
+        _ = child.kill() catch {};
+        runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "(failed to track backend process)", @errorName(err));
+        return;
+    };
 
     const stdout = child.stdout orelse {
         runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "(no stdout from child)", "");
@@ -140,13 +200,26 @@ fn workerMain(ctx: *Ctx) void {
     };
 
     streamStdout(ctx, stdout) catch |err| {
-        runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "(stdout read failed)", @errorName(err));
+        if (!ctx.adapter.isCancelled(ctx.session_id)) {
+            runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "(stdout read failed)", @errorName(err));
+        }
     };
 
     const term = child.wait() catch |err| {
-        runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "(wait failed)", @errorName(err));
+        const cancelled = ctx.adapter.unregisterActive(ctx.session_id);
+        if (cancelled) {
+            runner.appendAgentLine(ctx.sp, ctx.session_id, .complete, "Turn canceled.", "canceled");
+        } else {
+            runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "(wait failed)", @errorName(err));
+        }
         return;
     };
+
+    const cancelled = ctx.adapter.unregisterActive(ctx.session_id);
+    if (cancelled) {
+        runner.appendAgentLine(ctx.sp, ctx.session_id, .complete, "Turn canceled.", "canceled");
+        return;
+    }
 
     switch (term) {
         .Exited => |code| {
@@ -159,6 +232,24 @@ fn workerMain(ctx: *Ctx) void {
             }
         },
         else => runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "backend terminated abnormally", @tagName(ctx.kind)),
+    }
+}
+
+fn signalTerminate(id: std.process.Child.Id) !void {
+    switch (builtin.os.tag) {
+        .windows => {
+            std.os.windows.TerminateProcess(id, 1) catch |err| switch (err) {
+                error.AccessDenied => {},
+                else => return err,
+            };
+        },
+        .wasi => {},
+        else => {
+            std.posix.kill(id, std.posix.SIG.TERM) catch |err| switch (err) {
+                error.ProcessNotFound => {},
+                else => return err,
+            };
+        },
     }
 }
 
@@ -515,6 +606,7 @@ test "buildArgv adds claude streaming defaults once" {
 
     var ctx = Ctx{
         .gpa = a,
+        .adapter = undefined,
         .sp = undefined,
         .session_id = try a.dupe(u8, "s1"),
         .kind = .claude,
@@ -544,6 +636,7 @@ test "buildArgv adds codex json mode once" {
 
     var ctx = Ctx{
         .gpa = a,
+        .adapter = undefined,
         .sp = undefined,
         .session_id = try a.dupe(u8, "s1"),
         .kind = .codex,
