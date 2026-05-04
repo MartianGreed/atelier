@@ -136,6 +136,7 @@ pub const State = struct {
     sidebar_query: vaxis.widgets.TextInput,
     pending_delete_session_id: ?[]u8,
     inspector_open: bool,
+    inspector_git_cache: ?GitCache,
     prompt: vaxis.widgets.TextInput,
     attachments: std.ArrayList(Attachment),
     overlay: ?PromptOverlay,
@@ -153,6 +154,7 @@ pub const State = struct {
             .sidebar_query = .init(allocator),
             .pending_delete_session_id = null,
             .inspector_open = true,
+            .inspector_git_cache = null,
             .prompt = .init(allocator),
             .attachments = .empty,
             .overlay = null,
@@ -164,6 +166,7 @@ pub const State = struct {
         self.clearPendingDelete();
         self.clearPromptOverlay();
         self.clearAttachments();
+        self.clearInspectorGitCache();
         self.collapsed_projects.deinit(self.allocator);
         self.sidebar_query.deinit();
         self.prompt.deinit();
@@ -183,6 +186,7 @@ pub const State = struct {
         self.clearPendingDelete();
         self.clearPromptOverlay();
         self.clearAttachments();
+        self.clearInspectorGitCache();
     }
 
     pub fn resetForSessionSwitch(self: *State) void {
@@ -196,6 +200,7 @@ pub const State = struct {
         self.clearPendingDelete();
         self.clearPromptOverlay();
         self.clearAttachments();
+        self.clearInspectorGitCache();
     }
 
     fn clearCollapsedProjects(self: *State) void {
@@ -216,6 +221,11 @@ pub const State = struct {
     fn clearAttachments(self: *State) void {
         for (self.attachments.items) |*attachment| attachment.deinit(self.allocator);
         self.attachments.clearRetainingCapacity();
+    }
+
+    fn clearInspectorGitCache(self: *State) void {
+        if (self.inspector_git_cache) |*cache| cache.deinit(self.allocator);
+        self.inspector_git_cache = null;
     }
 };
 
@@ -1044,7 +1054,8 @@ fn drawContent(
             .width = layout.inspector_w,
             .height = layout.workspace_h,
         });
-        drawInspector(insp, p, session);
+        const inspector = try computeInspectorData(a, s, session, busy);
+        drawInspector(insp, p, inspector);
     }
 }
 
@@ -2757,7 +2768,68 @@ fn formatTimeOfDay(a: std.mem.Allocator, ms: i64) ![]const u8 {
 
 // ─── inspector ────────────────────────────────────────────────────────────
 
-fn drawInspector(insp: vaxis.Window, p: theme.Palette, session: state.Session) void {
+const InspectorData = struct {
+    current_task: TaskRecap,
+    steps: []const TaskStep,
+    touched_files: []const TouchedFile,
+    git_error_message: ?[]const u8,
+};
+
+const TaskRecap = struct {
+    title: []const u8,
+    detail: []const u8,
+    status: TaskStatus,
+};
+
+const TaskStatus = enum { idle, working, complete, canceled, failed };
+const StepStatus = enum { pending, running, done };
+const StepSource = enum { structured_agent_event, markdown_checklist, markdown_numbered_plan, inferred_activity };
+
+const TaskStep = struct {
+    text: []const u8,
+    status: StepStatus,
+    source: StepSource,
+};
+
+const GitFileStatus = enum { staged, modified, untracked, deleted };
+
+const TouchedFile = struct {
+    path: []const u8,
+    status: GitFileStatus,
+    additions: ?u32,
+    deletions: ?u32,
+    is_binary: bool,
+};
+
+const GitCache = struct {
+    project_id: []u8,
+    root: []u8,
+    items: []TouchedFile,
+    checked_at_ms: i64,
+    error_message: ?[]u8,
+
+    fn deinit(self: *GitCache, a: std.mem.Allocator) void {
+        a.free(self.project_id);
+        a.free(self.root);
+        for (self.items) |item| a.free(item.path);
+        a.free(self.items);
+        if (self.error_message) |msg| a.free(msg);
+        self.* = undefined;
+    }
+};
+
+fn computeInspectorData(a: std.mem.Allocator, s: *State, session: state.Session, busy: bool) !InspectorData {
+    try refreshInspectorGitCacheIfNeeded(s, session);
+    const cache = s.inspector_git_cache;
+    return .{
+        .current_task = try computeTaskRecap(a, session, busy),
+        .steps = try computeSteps(a, session, busy),
+        .touched_files = if (cache) |c| c.items else &.{},
+        .git_error_message = if (cache) |c| c.error_message else "Git status unavailable",
+    };
+}
+
+fn drawInspector(insp: vaxis.Window, p: theme.Palette, data: InspectorData) void {
     widgets.fillBg(insp, p.surface);
     if (insp.width == 0) return;
 
@@ -2789,23 +2861,14 @@ fn drawInspector(insp: vaxis.Window, p: theme.Palette, session: state.Session) v
     };
     widgets.printLeft(insp, y, 3, &task_ol);
     y += 1;
-    printClipped(insp, y, 3, insp.width -| 6, session.title, .{ .fg = p.text, .bg = p.surface });
+    printClipped(insp, y, 3, insp.width -| 6, data.current_task.title, .{ .fg = p.text, .bg = p.surface, .bold = true });
     y += 1;
-
-    // Progress bar
-    if (y + 1 < insp.height) {
-        widgets.progressBar(insp, 3, y, insp.width -| 6, session.progress, p.live, p.border, p.surface);
-        y += 2;
+    if (data.current_task.detail.len > 0 and y < insp.height) {
+        printClipped(insp, y, 3, insp.width -| 6, data.current_task.detail, .{ .fg = p.dim, .bg = p.surface });
+        y += 1;
     }
-
     if (y < insp.height) {
-        printClipped(insp, y, 3, insp.width -| 12, "4 of 5 steps", .{ .fg = p.dim, .bg = p.surface });
-        if (insp.width > 10) {
-            const pct = [_]vaxis.Segment{
-                .{ .text = "80%", .style = .{ .fg = p.text, .bg = p.surface } },
-            };
-            widgets.printLeft(insp, y, insp.width - 6, &pct);
-        }
+        printClipped(insp, y, 3, insp.width -| 6, @tagName(data.current_task.status), .{ .fg = statusColor(p, data.current_task.status), .bg = p.surface });
         y += 2;
     }
 
@@ -2814,24 +2877,25 @@ fn drawInspector(insp: vaxis.Window, p: theme.Palette, session: state.Session) v
     };
     widgets.printLeft(insp, y, 3, &steps_ol);
     y += 1;
-    const steps = [_]struct { mark: []const u8, text: []const u8, done: bool }{
-        .{ .mark = "✓", .text = "Initialize jj repository", .done = true },
-        .{ .mark = "✓", .text = "Add .gitignore and Cargo scaffolding", .done = true },
-        .{ .mark = "✓", .text = "Commit readme and license", .done = true },
-        .{ .mark = "◯", .text = "Push to origin with bookmark main", .done = false },
-        .{ .mark = "○", .text = "Wire install.sh to symlink binary", .done = false },
-    };
-    for (steps) |st| {
-        if (y >= insp.height -| 2) break;
-        const mark_fg = if (st.done) p.text else p.muted;
-        const text_fg = if (st.done) p.text else p.dim;
-        const row = [_]vaxis.Segment{
-            .{ .text = st.mark, .style = .{ .fg = mark_fg, .bg = p.surface } },
-            .{ .text = "  ", .style = .{ .bg = p.surface } },
-        };
-        widgets.printLeft(insp, y, 3, &row);
-        printClipped(insp, y, 6, insp.width -| 9, st.text, .{ .fg = text_fg, .bg = p.surface });
-        y += 1;
+    if (data.steps.len == 0) {
+        if (y < insp.height) {
+            printClipped(insp, y, 3, insp.width -| 6, "No explicit plan yet", .{ .fg = p.dim, .bg = p.surface, .italic = true });
+            y += 1;
+        }
+    } else {
+        for (data.steps[0..@min(data.steps.len, 6)]) |st| {
+            if (y >= insp.height -| 2) break;
+            const mark = stepMark(st.status);
+            const mark_fg = stepColor(p, st.status);
+            const text_fg = if (st.status == .pending) p.dim else p.text;
+            const row = [_]vaxis.Segment{
+                .{ .text = mark, .style = .{ .fg = mark_fg, .bg = p.surface, .bold = st.status == .running } },
+                .{ .text = "  ", .style = .{ .bg = p.surface } },
+            };
+            widgets.printLeft(insp, y, 3, &row);
+            printClipped(insp, y, 6, insp.width -| 9, st.text, .{ .fg = text_fg, .bg = p.surface });
+            y += 1;
+        }
     }
 
     if (y + 2 >= insp.height) return;
@@ -2844,40 +2908,607 @@ fn drawInspector(insp: vaxis.Window, p: theme.Palette, session: state.Session) v
     };
     widgets.printLeft(insp, y, 3, &touched);
     y += 1;
-    const files = [_]struct { path: []const u8, delta: []const u8, fg: theme.Color }{
-        .{ .path = "src/main.rs", .delta = "+42 -3", .fg = p.diff_add },
-        .{ .path = "Cargo.toml", .delta = "+8 -0", .fg = p.diff_add },
-        .{ .path = "scripts/install.sh", .delta = "new", .fg = p.new_badge },
-    };
-    for (files) |file| {
-        if (y >= insp.height -| 2) break;
+
+    if (data.git_error_message) |msg| {
+        if (y < insp.height) printClipped(insp, y, 3, insp.width -| 6, msg, .{ .fg = p.dim, .bg = p.surface, .italic = true });
+        return;
+    }
+    if (data.touched_files.len == 0) {
+        if (y < insp.height) printClipped(insp, y, 3, insp.width -| 6, "No working tree changes", .{ .fg = p.dim, .bg = p.surface, .italic = true });
+        return;
+    }
+
+    for (data.touched_files[0..@min(data.touched_files.len, 8)]) |file| {
+        if (y >= insp.height -| 1) break;
         const row = [_]vaxis.Segment{
-            .{ .text = "▌ ", .style = .{ .fg = p.label, .bg = p.surface } },
+            .{ .text = "▌ ", .style = .{ .fg = gitStatusColor(p, file.status), .bg = p.surface } },
         };
         widgets.printLeft(insp, y, 3, &row);
-        const delta_w: u16 = @intCast(file.delta.len);
+        var delta_buf: [32]u8 = undefined;
+        const delta = touchedDeltaText(&delta_buf, file);
+        const delta_w: u16 = @intCast(delta.len);
         const delta_x: u16 = if (insp.width > delta_w + 4) insp.width - delta_w - 3 else insp.width;
         const path_w: u16 = if (delta_x > 6) delta_x - 6 else 0;
         printClipped(insp, y, 5, path_w, file.path, .{ .fg = p.text, .bg = p.surface, .bold = true });
         if (delta_x < insp.width) {
-            const delta = [_]vaxis.Segment{
-                .{ .text = file.delta, .style = .{ .fg = file.fg, .bg = p.surface } },
+            const delta_seg = [_]vaxis.Segment{
+                .{ .text = delta, .style = .{ .fg = gitDeltaColor(p, file), .bg = p.surface } },
             };
-            widgets.printLeft(insp, y, delta_x, &delta);
+            widgets.printLeft(insp, y, delta_x, &delta_seg);
         }
         y += 1;
     }
+}
 
-    if (y + 3 >= insp.height) return;
-    y += 1;
-    widgets.hline(insp, y, p.border, p.surface);
-    y += 2;
-    const notes = [_]vaxis.Segment{
-        .{ .text = "NOTES", .style = .{ .fg = p.label, .bg = p.surface, .bold = true } },
+fn statusColor(p: theme.Palette, status: TaskStatus) theme.Color {
+    return switch (status) {
+        .idle => p.dim,
+        .working => p.live,
+        .complete => p.diff_add,
+        .canceled => p.muted,
+        .failed => p.warn,
     };
-    widgets.printLeft(insp, y, 3, &notes);
-    y += 1;
-    printClipped(insp, y, 3, insp.width -| 6, "Uses conventional commit style. Push only after lint + type checks pass.", .{ .fg = p.dim, .bg = p.surface, .italic = true });
+}
+
+fn stepMark(status: StepStatus) []const u8 {
+    return switch (status) {
+        .done => "✓",
+        .running => "●",
+        .pending => "○",
+    };
+}
+
+fn stepColor(p: theme.Palette, status: StepStatus) theme.Color {
+    return switch (status) {
+        .done => p.diff_add,
+        .running => p.live,
+        .pending => p.muted,
+    };
+}
+
+fn gitStatusColor(p: theme.Palette, status: GitFileStatus) theme.Color {
+    return switch (status) {
+        .staged => p.live,
+        .modified => p.label,
+        .untracked => p.new_badge,
+        .deleted => p.warn,
+    };
+}
+
+fn gitDeltaColor(p: theme.Palette, file: TouchedFile) theme.Color {
+    if (file.status == .deleted) return p.warn;
+    if (file.status == .untracked) return p.new_badge;
+    if ((file.deletions orelse 0) > 0) return p.warn;
+    return p.diff_add;
+}
+
+fn touchedDeltaText(buf: []u8, file: TouchedFile) []const u8 {
+    if (file.status == .untracked) return "new";
+    if (file.status == .deleted) return "deleted";
+    if (file.is_binary) return "binary";
+    if (file.additions == null and file.deletions == null) return @tagName(file.status);
+    return std.fmt.bufPrint(buf, "+{d} -{d}", .{ file.additions orelse 0, file.deletions orelse 0 }) catch "";
+}
+
+fn countDoneSteps(steps: []const TaskStep) usize {
+    var done: usize = 0;
+    for (steps) |step| {
+        if (step.status == .done) done += 1;
+    }
+    return done;
+}
+
+fn computeTaskRecap(a: std.mem.Allocator, session: state.Session, busy: bool) !TaskRecap {
+    const latest_user = latestLogIndex(session.log, .user);
+    if (latest_user == null) {
+        return .{
+            .title = try a.dupe(u8, "No task yet"),
+            .detail = try a.dupe(u8, "Start by sending a prompt"),
+            .status = .idle,
+        };
+    }
+
+    var title = try taskTitleFromUserPrompt(a, session.log[latest_user.?].content);
+    if (title.len == 0) title = try normalizedFirstLine(a, session.title);
+    const status = taskStatus(session, busy);
+    const detail = try latestActivityDetail(a, session.log, latest_user.?, busy, status);
+    return .{ .title = title, .detail = detail, .status = status };
+}
+
+fn taskStatus(session: state.Session, busy: bool) TaskStatus {
+    if (busy) return .working;
+    var i = session.log.len;
+    while (i > 0) {
+        i -= 1;
+        const entry = session.log[i];
+        if (entry.kind == .complete) {
+            if (std.mem.eql(u8, entry.meta, "canceled")) return .canceled;
+            if (std.mem.indexOf(u8, entry.meta, "fail") != null or std.mem.indexOf(u8, entry.meta, "error") != null) return .failed;
+            return .complete;
+        }
+        if (entry.kind == .user) break;
+    }
+    return switch (session.status) {
+        .failed => .failed,
+        .completed => .complete,
+        else => .idle,
+    };
+}
+
+fn latestActivityDetail(a: std.mem.Allocator, log: []const state.LogEntry, latest_user_idx: usize, busy: bool, status: TaskStatus) ![]const u8 {
+    if (busy) {
+        var i = log.len;
+        while (i > latest_user_idx + 1) {
+            i -= 1;
+            const entry = log[i];
+            if ((entry.kind == .tool or entry.kind == .reasoning) and std.mem.trim(u8, entry.content, " \t\r\n").len > 0) {
+                return normalizedFirstLine(a, entry.content);
+            }
+        }
+        return try a.dupe(u8, "");
+    }
+    return try a.dupe(u8, @tagName(status));
+}
+
+fn latestLogIndex(log: []const state.LogEntry, kind: state.LogKind) ?usize {
+    var i = log.len;
+    while (i > 0) {
+        i -= 1;
+        if (log[i].kind == kind) return i;
+    }
+    return null;
+}
+
+fn taskTitleFromUserPrompt(a: std.mem.Allocator, prompt: []const u8) ![]const u8 {
+    return normalizedFirstLine(a, stripPlanPrefix(prompt));
+}
+
+fn stripPlanPrefix(prompt: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
+    if (!std.mem.startsWith(u8, trimmed, "/plan")) return trimmed;
+    if (trimmed.len == 5) return "";
+    const next = trimmed[5];
+    if (next == ' ' or next == '\t' or next == '\r' or next == '\n') return std.mem.trim(u8, trimmed[6..], " \t\r\n");
+    return trimmed;
+}
+
+fn normalizedFirstLine(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len > 0) return collapseWhitespace(a, trimmed);
+    }
+    return try a.dupe(u8, "");
+}
+
+fn collapseWhitespace(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var in_ws = false;
+    for (text) |c| {
+        if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+            in_ws = true;
+            continue;
+        }
+        if (in_ws and out.items.len > 0) try out.append(a, ' ');
+        try out.append(a, c);
+        in_ws = false;
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn computeSteps(a: std.mem.Allocator, session: state.Session, busy: bool) ![]const TaskStep {
+    const start_idx = if (latestLogIndex(session.log, .user)) |idx| idx + 1 else 0;
+    if (try structuredSteps(a, session.log[start_idx..])) |steps| return limitSteps(steps);
+    const agent_text = try collectAgentText(a, session.log[start_idx..]);
+    if (try parseChecklistSteps(a, agent_text, busy)) |steps| return limitSteps(steps);
+    if (try parseNumberedPlanSteps(a, agent_text, busy)) |steps| return limitSteps(steps);
+    if (try activitySteps(a, session.log[start_idx..], busy)) |steps| return limitSteps(steps);
+    return &.{};
+}
+
+fn limitSteps(steps: []const TaskStep) []const TaskStep {
+    return steps[0..@min(steps.len, 6)];
+}
+
+fn structuredSteps(a: std.mem.Allocator, log: []const state.LogEntry) !?[]const TaskStep {
+    var out: std.ArrayList(TaskStep) = .empty;
+    for (log) |entry| {
+        if (!std.mem.startsWith(u8, entry.meta, "step:")) continue;
+        const status_s = entry.meta[5..];
+        const status: StepStatus = if (std.mem.eql(u8, status_s, "done")) .done else if (std.mem.eql(u8, status_s, "running")) .running else .pending;
+        const text = try normalizedFirstLine(a, entry.content);
+        if (text.len == 0) continue;
+        try out.append(a, .{ .text = text, .status = status, .source = .structured_agent_event });
+    }
+    if (out.items.len == 0) return null;
+    const owned = try out.toOwnedSlice(a);
+    return owned;
+}
+
+fn collectAgentText(a: std.mem.Allocator, log: []const state.LogEntry) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var needs_sep = false;
+    for (log) |entry| {
+        if (entry.kind != .agent) continue;
+        if (entry.content.len == 0) continue;
+        if (needs_sep and !isInlineAgentChunk(entry.meta)) try out.append(a, '\n');
+        try out.appendSlice(a, entry.content);
+        needs_sep = true;
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn parseChecklistSteps(a: std.mem.Allocator, markdown: []const u8, busy: bool) !?[]const TaskStep {
+    var out: std.ArrayList(TaskStep) = .empty;
+    var it = std.mem.splitScalar(u8, markdown, '\n');
+    while (it.next()) |line| {
+        if (parseChecklistLine(line)) |parsed| {
+            const text = try collapseWhitespace(a, parsed.text);
+            if (text.len == 0) continue;
+            try out.append(a, .{ .text = text, .status = parsed.status, .source = .markdown_checklist });
+        }
+    }
+    if (out.items.len == 0) return null;
+    if (busy) markFirstPendingRunning(out.items);
+    const owned = try out.toOwnedSlice(a);
+    return owned;
+}
+
+const ParsedChecklist = struct { status: StepStatus, text: []const u8 };
+
+fn parseChecklistLine(line: []const u8) ?ParsedChecklist {
+    var s = std.mem.trimLeft(u8, line, " \t");
+    if (s.len >= 2 and (s[0] == '-' or s[0] == '*' or s[0] == '+') and s[1] == ' ') {
+        s = std.mem.trimLeft(u8, s[2..], " \t");
+    } else if (stripNumberPrefix(s)) |rest| {
+        s = rest;
+    } else return null;
+
+    if (s.len < 3 or s[0] != '[' or s[2] != ']') return null;
+    const status: StepStatus = switch (s[1]) {
+        'x', 'X' => .done,
+        ' ' => .pending,
+        else => return null,
+    };
+    return .{ .status = status, .text = std.mem.trim(u8, s[3..], " \t") };
+}
+
+fn parseNumberedPlanSteps(a: std.mem.Allocator, markdown: []const u8, busy: bool) !?[]const TaskStep {
+    var out: std.ArrayList(TaskStep) = .empty;
+    var in_section = false;
+    var saw_item = false;
+    var in_fence = false;
+    var it = std.mem.splitScalar(u8, markdown, '\n');
+    while (it.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, trimmed, "```")) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if (in_fence) continue;
+        if (isPlanHeading(trimmed)) {
+            in_section = true;
+            continue;
+        }
+        if (trimmed.len == 0) {
+            if (saw_item) break;
+            continue;
+        }
+        if (std.mem.startsWith(u8, trimmed, "#") and in_section) break;
+        if (!in_section) continue;
+        if (parsePlanListLine(trimmed)) |text_raw| {
+            const text = try collapseWhitespace(a, text_raw);
+            if (text.len == 0) continue;
+            try out.append(a, .{ .text = text, .status = .pending, .source = .markdown_numbered_plan });
+            saw_item = true;
+        } else if (saw_item) break;
+    }
+    if (out.items.len == 0) return null;
+    if (busy) markFirstPendingRunning(out.items);
+    const owned = try out.toOwnedSlice(a);
+    return owned;
+}
+
+fn isPlanHeading(trimmed: []const u8) bool {
+    var s = trimmed;
+    while (s.len > 0 and s[0] == '#') s = s[1..];
+    s = std.mem.trim(u8, s, " \t:.-");
+    return containsIgnoreCase(s, "plan") or containsIgnoreCase(s, "steps") or containsIgnoreCase(s, "implementation") or containsIgnoreCase(s, "approach");
+}
+
+fn parsePlanListLine(line: []const u8) ?[]const u8 {
+    if (line.len >= 2 and (line[0] == '-' or line[0] == '*' or line[0] == '+') and line[1] == ' ') {
+        const rest = std.mem.trim(u8, line[2..], " \t");
+        if (std.mem.startsWith(u8, rest, "[")) return null;
+        return rest;
+    }
+    return stripNumberPrefix(line);
+}
+
+fn stripNumberPrefix(line: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < line.len and std.ascii.isDigit(line[i])) i += 1;
+    if (i == 0 or i >= line.len) return null;
+    if (line[i] != '.' and line[i] != ')') return null;
+    i += 1;
+    if (i >= line.len or (line[i] != ' ' and line[i] != '\t')) return null;
+    return std.mem.trimLeft(u8, line[i + 1 ..], " \t");
+}
+
+fn markFirstPendingRunning(steps: []TaskStep) void {
+    for (steps) |*step| {
+        if (step.status == .pending) {
+            step.status = .running;
+            return;
+        }
+    }
+}
+
+fn activitySteps(a: std.mem.Allocator, log: []const state.LogEntry, busy: bool) !?[]const TaskStep {
+    var out: std.ArrayList(TaskStep) = .empty;
+    for (log) |entry| {
+        if (entry.kind != .tool) continue;
+        const text = try normalizedFirstLine(a, entry.content);
+        if (text.len == 0) continue;
+        try out.append(a, .{ .text = text, .status = .done, .source = .inferred_activity });
+    }
+    if (out.items.len == 0) return null;
+    if (busy and out.items.len > 0) out.items[out.items.len - 1].status = .running;
+    const owned = try out.toOwnedSlice(a);
+    return owned;
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        var ok = true;
+        for (needle, 0..) |c, j| {
+            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(c)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+const git_cache_refresh_ms: i64 = 1500;
+
+fn refreshInspectorGitCacheIfNeeded(s: *State, session: state.Session) !void {
+    const now = std.time.milliTimestamp();
+    if (s.inspector_git_cache) |cache| {
+        if (std.mem.eql(u8, cache.project_id, session.project_id) and now - cache.checked_at_ms < git_cache_refresh_ms) return;
+    }
+    if (s.inspector_git_cache) |*cache| cache.deinit(s.allocator);
+    s.inspector_git_cache = loadGitCache(s.allocator, session, now) catch |err| try errorGitCache(s.allocator, session.project_id, now, err);
+}
+
+fn errorGitCache(a: std.mem.Allocator, project_id_raw: []const u8, now: i64, err: anyerror) !GitCache {
+    return .{
+        .project_id = try a.dupe(u8, project_id_raw),
+        .root = try a.dupe(u8, ""),
+        .items = &.{},
+        .checked_at_ms = now,
+        .error_message = try std.fmt.allocPrint(a, "git status failed: {s}", .{@errorName(err)}),
+    };
+}
+
+fn loadGitCache(a: std.mem.Allocator, session: state.Session, now: i64) !GitCache {
+    const project_id = try a.dupe(u8, session.project_id);
+    errdefer a.free(project_id);
+    const root = resolveGitRoot(a, session) catch |err| switch (err) {
+        error.NotGitRepository => return .{
+            .project_id = project_id,
+            .root = try a.dupe(u8, ""),
+            .items = &.{},
+            .checked_at_ms = now,
+            .error_message = try a.dupe(u8, "Not a git repository"),
+        },
+        error.FileNotFound => return .{
+            .project_id = project_id,
+            .root = try a.dupe(u8, ""),
+            .items = &.{},
+            .checked_at_ms = now,
+            .error_message = try a.dupe(u8, "git not found"),
+        },
+        else => return err,
+    };
+    errdefer a.free(root);
+    const items = loadTouchedFiles(a, root) catch |err| return .{
+        .project_id = project_id,
+        .root = root,
+        .items = &.{},
+        .checked_at_ms = now,
+        .error_message = try std.fmt.allocPrint(a, "git status failed: {s}", .{@errorName(err)}),
+    };
+    return .{ .project_id = project_id, .root = root, .items = items, .checked_at_ms = now, .error_message = null };
+}
+
+fn resolveGitRoot(a: std.mem.Allocator, session: state.Session) ![]u8 {
+    const dir = try projectWorkingDir(a, session.project_id);
+    defer a.free(dir);
+    const argv = [_][]const u8{ "git", "-C", dir, "rev-parse", "--show-toplevel" };
+    const result = try std.process.Child.run(.{ .allocator = a, .argv = &argv, .max_output_bytes = 16 * 1024 });
+    defer a.free(result.stderr);
+    defer a.free(result.stdout);
+    const ok = switch (result.term) { .Exited => |code| code == 0, else => false };
+    if (!ok) return error.NotGitRepository;
+    const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
+    if (trimmed.len == 0) return error.NotGitRepository;
+    return try a.dupe(u8, trimmed);
+}
+
+fn projectWorkingDir(a: std.mem.Allocator, project_id: []const u8) ![]u8 {
+    const trimmed = std.mem.trim(u8, project_id, " \t\r\n");
+    if (looksLikePath(trimmed)) return expandHomePath(a, trimmed);
+    return std.fs.cwd().realpathAlloc(a, ".") catch try a.dupe(u8, ".");
+}
+
+fn looksLikePath(s: []const u8) bool {
+    return s.len > 0 and (s[0] == '/' or s[0] == '~' or s[0] == '.' or std.mem.indexOfScalar(u8, s, std.fs.path.sep) != null);
+}
+
+fn expandHomePath(a: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (std.mem.eql(u8, path, "~")) {
+        const home = std.process.getEnvVarOwned(a, "HOME") catch return try a.dupe(u8, path);
+        return home;
+    }
+    if (std.mem.startsWith(u8, path, "~/")) {
+        const home = std.process.getEnvVarOwned(a, "HOME") catch return try a.dupe(u8, path);
+        defer a.free(home);
+        return try std.fs.path.join(a, &.{ home, path[2..] });
+    }
+    return try a.dupe(u8, path);
+}
+
+const StatusEntry = struct { path: []const u8, status: GitFileStatus };
+const NumStat = struct { path: []const u8, additions: ?u32, deletions: ?u32, is_binary: bool };
+
+fn loadTouchedFiles(a: std.mem.Allocator, root: []const u8) ![]TouchedFile {
+    const status_out = try runGit(a, root, &.{ "status", "--porcelain=v1", "-z" });
+    defer a.free(status_out);
+    const diff_out = try runGit(a, root, &.{ "diff", "--numstat", "--" });
+    defer a.free(diff_out);
+    const cached_out = try runGit(a, root, &.{ "diff", "--cached", "--numstat", "--" });
+    defer a.free(cached_out);
+
+    const statuses = try parsePorcelainStatus(a, status_out);
+    defer freeStatusEntries(a, statuses);
+    const stats = try parseCombinedNumstat(a, diff_out, cached_out);
+    defer freeNumStats(a, stats);
+
+    var out: std.ArrayList(TouchedFile) = .empty;
+    for (statuses) |st| {
+        const ns = findNumStat(stats, st.path);
+        try out.append(a, .{
+            .path = try a.dupe(u8, st.path),
+            .status = st.status,
+            .additions = if (ns) |n| n.additions else null,
+            .deletions = if (ns) |n| n.deletions else null,
+            .is_binary = if (ns) |n| n.is_binary else false,
+        });
+    }
+    std.mem.sort(TouchedFile, out.items, {}, touchedLessThan);
+    return out.toOwnedSlice(a);
+}
+
+fn runGit(a: std.mem.Allocator, root: []const u8, args: []const []const u8) ![]u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(a);
+    try argv.append(a, "git");
+    try argv.append(a, "-C");
+    try argv.append(a, root);
+    for (args) |arg| try argv.append(a, arg);
+    const result = try std.process.Child.run(.{ .allocator = a, .argv = argv.items, .max_output_bytes = 1024 * 1024 });
+    defer a.free(result.stderr);
+    const ok = switch (result.term) { .Exited => |code| code == 0, else => false };
+    if (!ok) {
+        a.free(result.stdout);
+        return error.GitFailed;
+    }
+    return result.stdout;
+}
+
+fn parsePorcelainStatus(a: std.mem.Allocator, output: []const u8) ![]StatusEntry {
+    var out: std.ArrayList(StatusEntry) = .empty;
+    var i: usize = 0;
+    while (i < output.len) {
+        const end = std.mem.indexOfScalarPos(u8, output, i, 0) orelse output.len;
+        const rec = output[i..end];
+        i = end + 1;
+        if (rec.len < 4) continue;
+        const x = rec[0];
+        const y = rec[1];
+        const path = rec[3..];
+        if ((x == 'R' or x == 'C') and i < output.len) {
+            const old_end = std.mem.indexOfScalarPos(u8, output, i, 0) orelse output.len;
+            i = old_end + 1;
+        }
+        try out.append(a, .{ .path = try a.dupe(u8, path), .status = gitStatusFromXY(x, y) });
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn gitStatusFromXY(x: u8, y: u8) GitFileStatus {
+    if (x == '?' and y == '?') return .untracked;
+    if (x == 'D' or y == 'D') return .deleted;
+    if (x != ' ' and x != '?') return .staged;
+    return .modified;
+}
+
+fn freeStatusEntries(a: std.mem.Allocator, entries: []StatusEntry) void {
+    for (entries) |entry| a.free(entry.path);
+    a.free(entries);
+}
+
+fn parseCombinedNumstat(a: std.mem.Allocator, unstaged: []const u8, cached: []const u8) ![]NumStat {
+    var out: std.ArrayList(NumStat) = .empty;
+    try appendNumstat(a, &out, unstaged);
+    try appendNumstat(a, &out, cached);
+    return out.toOwnedSlice(a);
+}
+
+fn appendNumstat(a: std.mem.Allocator, out: *std.ArrayList(NumStat), output: []const u8) !void {
+    var it = std.mem.splitScalar(u8, output, '\n');
+    while (it.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, "\r");
+        if (line.len == 0) continue;
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const add_s = fields.next() orelse continue;
+        const del_s = fields.next() orelse continue;
+        const path = fields.rest();
+        if (path.len == 0) continue;
+        const binary = std.mem.eql(u8, add_s, "-") or std.mem.eql(u8, del_s, "-");
+        const adds: ?u32 = if (binary) null else std.fmt.parseUnsigned(u32, add_s, 10) catch null;
+        const dels: ?u32 = if (binary) null else std.fmt.parseUnsigned(u32, del_s, 10) catch null;
+        if (findNumStatIndex(out.items, path)) |idx| {
+            var item = &out.items[idx];
+            item.is_binary = item.is_binary or binary;
+            if (!item.is_binary) {
+                item.additions = (item.additions orelse 0) + (adds orelse 0);
+                item.deletions = (item.deletions orelse 0) + (dels orelse 0);
+            } else {
+                item.additions = null;
+                item.deletions = null;
+            }
+            continue;
+        }
+        try out.append(a, .{ .path = try a.dupe(u8, path), .additions = adds, .deletions = dels, .is_binary = binary });
+    }
+}
+
+fn findNumStat(stats: []const NumStat, path: []const u8) ?NumStat {
+    if (findNumStatIndex(stats, path)) |idx| return stats[idx];
+    return null;
+}
+
+fn findNumStatIndex(stats: []const NumStat, path: []const u8) ?usize {
+    for (stats, 0..) |st, idx| if (std.mem.eql(u8, st.path, path)) return idx;
+    return null;
+}
+
+fn freeNumStats(a: std.mem.Allocator, stats: []NumStat) void {
+    for (stats) |st| a.free(st.path);
+    a.free(stats);
+}
+
+fn touchedLessThan(_: void, lhs: TouchedFile, rhs: TouchedFile) bool {
+    const lr = gitStatusRank(lhs.status);
+    const rr = gitStatusRank(rhs.status);
+    if (lr != rr) return lr < rr;
+    return std.mem.lessThan(u8, lhs.path, rhs.path);
+}
+
+fn gitStatusRank(status: GitFileStatus) u8 {
+    return switch (status) {
+        .staged => 0,
+        .modified => 0,
+        .untracked => 1,
+        .deleted => 2,
+    };
 }
 
 // ─── prompt ───────────────────────────────────────────────────────────────
@@ -4521,6 +5152,95 @@ test "sessionBusy tracks in-flight turns from raw log" {
 
     const no_log = [_]state.LogEntry{};
     try std.testing.expect(!sessionBusy(&no_log));
+}
+
+test "inspector task recap uses latest user prompt and strips slash plan" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const log = [_]state.LogEntry{
+        .{ .timestamp_ms = 1, .kind = .user, .content = "old task", .meta = "" },
+        .{ .timestamp_ms = 2, .kind = .complete, .content = "Turn complete.", .meta = "task complete" },
+        .{ .timestamp_ms = 3, .kind = .user, .content = "  /plan   Refactor   auth\nwith details", .meta = "" },
+        .{ .timestamp_ms = 4, .kind = .tool, .content = "Running zig build test", .meta = "tool:zig" },
+    };
+    const recap = try computeTaskRecap(a, testSessionWithLog("s1", "sqlv", "claude", .running, &log), true);
+    try std.testing.expectEqualStrings("Refactor auth", recap.title);
+    try std.testing.expectEqualStrings("Running zig build test", recap.detail);
+    try std.testing.expectEqual(TaskStatus.working, recap.status);
+}
+
+test "inspector task recap empty state has no fake task" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const recap = try computeTaskRecap(a, testSession("s1", "sqlv", "claude", .running), false);
+    try std.testing.expectEqualStrings("No task yet", recap.title);
+    try std.testing.expectEqualStrings("Start by sending a prompt", recap.detail);
+    try std.testing.expectEqual(TaskStatus.idle, recap.status);
+}
+
+test "inspector parses markdown checklists" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const steps = (try parseChecklistSteps(a,
+        \\Plan:
+        \\- [x] Parse config
+        \\- [ ] Add git data
+        \\1. [ ] Update tests
+    , true)).?;
+    try std.testing.expectEqual(@as(usize, 3), steps.len);
+    try std.testing.expectEqualStrings("Parse config", steps[0].text);
+    try std.testing.expectEqual(StepStatus.done, steps[0].status);
+    try std.testing.expectEqual(StepStatus.running, steps[1].status);
+    try std.testing.expectEqualStrings("Update tests", steps[2].text);
+    try std.testing.expectEqual(StepSource.markdown_checklist, steps[2].source);
+}
+
+test "inspector parses numbered plan sections" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const steps = (try parseNumberedPlanSteps(a,
+        \\Intro text
+        \\## Implementation plan
+        \\1. Add model
+        \\2. Wire renderer
+        \\- Validate tests
+        \\Done
+    , true)).?;
+    try std.testing.expectEqual(@as(usize, 3), steps.len);
+    try std.testing.expectEqualStrings("Add model", steps[0].text);
+    try std.testing.expectEqual(StepStatus.running, steps[0].status);
+    try std.testing.expectEqualStrings("Validate tests", steps[2].text);
+    try std.testing.expectEqual(StepSource.markdown_numbered_plan, steps[2].source);
+}
+
+test "inspector git parsers merge porcelain and numstat fixtures" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const porcelain = " M src/screens/session.zig\x00A  src/agents/cli.zig\x00?? PLAN.md\x00 D old.txt\x00";
+    const statuses = try parsePorcelainStatus(a, porcelain);
+    defer freeStatusEntries(a, statuses);
+    try std.testing.expectEqual(@as(usize, 4), statuses.len);
+    try std.testing.expectEqual(GitFileStatus.modified, statuses[0].status);
+    try std.testing.expectEqual(GitFileStatus.staged, statuses[1].status);
+    try std.testing.expectEqual(GitFileStatus.untracked, statuses[2].status);
+    try std.testing.expectEqual(GitFileStatus.deleted, statuses[3].status);
+
+    const stats = try parseCombinedNumstat(a, "10\t2\tsrc/screens/session.zig\n-\t-\timage.png\n", "4\t1\tsrc/screens/session.zig\n3\t0\tsrc/agents/cli.zig\n");
+    defer freeNumStats(a, stats);
+    const session_stat = findNumStat(stats, "src/screens/session.zig").?;
+    try std.testing.expectEqual(@as(u32, 14), session_stat.additions.?);
+    try std.testing.expectEqual(@as(u32, 3), session_stat.deletions.?);
+    try std.testing.expect(findNumStat(stats, "image.png").?.is_binary);
 }
 
 test "busyStatusLabel animates only in chrome" {

@@ -6,7 +6,7 @@
 //! - claude:   `claude --print <prompt>`
 //! - codex:    `codex exec <prompt>`
 //! - opencode: `opencode run <prompt>`
-//! - pi:       `pi --print <prompt>`
+//! - pi:       `pi --mode json -p <prompt>`
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -258,9 +258,10 @@ fn buildArgv(ctx: *Ctx, argv: *std.ArrayList([]const u8)) !void {
     for (ctx.args) |a| try argv.append(ctx.gpa, a);
 
     switch (ctx.kind) {
-        .claude, .pi => {
+        .claude => {
             if (!hasAny(ctx.args, &.{ "--print", "-p" })) try argv.append(ctx.gpa, "--print");
         },
+        .pi => {},
         .codex => {
             if (!hasAny(ctx.args, &.{"exec"})) try argv.append(ctx.gpa, "exec");
         },
@@ -271,6 +272,7 @@ fn buildArgv(ctx: *Ctx, argv: *std.ArrayList([]const u8)) !void {
 
     try appendDefaultStreamingArgs(ctx, argv);
 
+    if (ctx.kind == .pi and !hasAny(ctx.args, &.{ "--print", "-p" })) try argv.append(ctx.gpa, "-p");
     try argv.append(ctx.gpa, ctx.prompt);
 }
 
@@ -289,7 +291,18 @@ fn appendDefaultStreamingArgs(ctx: *Ctx, argv: *std.ArrayList([]const u8)) !void
                 try argv.append(ctx.gpa, "--json");
             }
         },
-        else => {},
+        .opencode => {
+            if (!hasFlagName(ctx.args, "--format")) {
+                try argv.append(ctx.gpa, "--format");
+                try argv.append(ctx.gpa, "json");
+            }
+        },
+        .pi => {
+            if (!hasFlagName(ctx.args, "--mode")) {
+                try argv.append(ctx.gpa, "--mode");
+                try argv.append(ctx.gpa, "json");
+            }
+        },
     }
 }
 
@@ -310,13 +323,14 @@ fn hasFlagName(args: []const []const u8, flag: []const u8) bool {
     return false;
 }
 
-const StructuredMode = enum { none, claude, codex };
+const StructuredMode = enum { none, claude, codex, generic };
 
 fn structuredModeFor(kind: Kind, args: []const []const u8) StructuredMode {
     return switch (kind) {
         .claude => if (!hasFlagName(args, "--output-format") or hasFlagValue(args, "--output-format", "stream-json")) .claude else .none,
         .codex => .codex,
-        else => .none,
+        .opencode => if (!hasFlagName(args, "--format") or hasFlagValue(args, "--format", "json")) .generic else .none,
+        .pi => if (!hasFlagName(args, "--mode") or hasFlagValue(args, "--mode", "json")) .generic else .none,
     };
 }
 
@@ -429,7 +443,8 @@ fn parseStreamJson(gpa: std.mem.Allocator, mode: StructuredMode, line: []const u
     return switch (mode) {
         .claude => try parseClaudeStreamEvent(gpa, root),
         .codex => try parseCodexStreamEvent(gpa, root),
-        .none => try parseGenericStreamEvent(gpa, root),
+        .generic => try parseGenericStreamEvent(gpa, root),
+        .none => error.NotStructured,
     };
 }
 
@@ -596,6 +611,9 @@ fn extractText(v: std.json.Value) ?[]const u8 {
         if (m.object.get("content")) |c| if (c == .string) return c.string;
     };
     if (v.object.get("toolName")) |name| if (name == .string) return name.string;
+    if (v.object.get("tool_name")) |name| if (name == .string) return name.string;
+    if (v.object.get("name")) |name| if (name == .string) return name.string;
+    if (v.object.get("command")) |cmd| if (cmd == .string) return cmd.string;
     return null;
 }
 
@@ -673,6 +691,57 @@ test "parseStreamJson handles claude text deltas" {
     try std.testing.expectEqualStrings(inline_stream_meta, event.meta);
 }
 
+test "buildArgv adds opencode and pi json modes" {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const a = gpa.allocator();
+
+    var open_ctx = Ctx{
+        .gpa = a,
+        .adapter = undefined,
+        .sp = undefined,
+        .session_id = try a.dupe(u8, "s1"),
+        .kind = .opencode,
+        .bin = try a.dupe(u8, "opencode"),
+        .args = try a.alloc([]u8, 0),
+        .prompt = try a.dupe(u8, "hello"),
+    };
+    defer {
+        a.free(open_ctx.session_id);
+        a.free(open_ctx.bin);
+        a.free(open_ctx.args);
+        a.free(open_ctx.prompt);
+    }
+    var open_argv: std.ArrayList([]const u8) = .empty;
+    defer open_argv.deinit(a);
+    try buildArgv(&open_ctx, &open_argv);
+    try std.testing.expect(hasAny(open_argv.items, &.{"--format"}));
+    try std.testing.expect(hasAny(open_argv.items, &.{"json"}));
+
+    var pi_ctx = Ctx{
+        .gpa = a,
+        .adapter = undefined,
+        .sp = undefined,
+        .session_id = try a.dupe(u8, "s2"),
+        .kind = .pi,
+        .bin = try a.dupe(u8, "pi"),
+        .args = try a.alloc([]u8, 0),
+        .prompt = try a.dupe(u8, "hello"),
+    };
+    defer {
+        a.free(pi_ctx.session_id);
+        a.free(pi_ctx.bin);
+        a.free(pi_ctx.args);
+        a.free(pi_ctx.prompt);
+    }
+    var pi_argv: std.ArrayList([]const u8) = .empty;
+    defer pi_argv.deinit(a);
+    try buildArgv(&pi_ctx, &pi_argv);
+    try std.testing.expect(hasAny(pi_argv.items, &.{"--mode"}));
+    try std.testing.expect(hasAny(pi_argv.items, &.{"json"}));
+    try std.testing.expect(hasAny(pi_argv.items, &.{"-p"}));
+}
+
 test "parseStreamJson handles codex delta notifications" {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -686,4 +755,26 @@ test "parseStreamJson handles codex delta notifications" {
     try std.testing.expectEqual(state.LogKind.agent, event.kind);
     try std.testing.expectEqualStrings("Running", event.text);
     try std.testing.expectEqualStrings(inline_stream_meta, event.meta);
+}
+
+test "parseStreamJson handles generic pi and opencode tool events" {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const a = gpa.allocator();
+
+    const pi_event = (try parseStreamJson(a, .generic,
+        \\{"type":"tool_execution_start","tool_name":"read"}
+    )).?;
+    defer pi_event.deinit(a);
+    try std.testing.expectEqual(state.LogKind.tool, pi_event.kind);
+    try std.testing.expectEqualStrings("read", pi_event.text);
+    try std.testing.expectEqualStrings("tool_execution_start", pi_event.meta);
+
+    const open_event = (try parseStreamJson(a, .generic,
+        \\{"type":"message_update","content":"hello"}
+    )).?;
+    defer open_event.deinit(a);
+    try std.testing.expectEqual(state.LogKind.agent, open_event.kind);
+    try std.testing.expectEqualStrings("hello", open_event.text);
+    try std.testing.expectEqualStrings(inline_stream_meta, open_event.meta);
 }
