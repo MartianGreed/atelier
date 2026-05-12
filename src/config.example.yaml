@@ -20,6 +20,8 @@ agents:
   # Default agent selected when creating a new session: claude, codex,
   # opencode, or pi. Each runtime can be a scalar bin name or a map.
   default: claude
+  # Canceling an active request requires pressing Esc twice within this window.
+  cancel_double_press_ms: 200
   claude:
     bin: claude
     args: []

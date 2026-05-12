@@ -6,6 +6,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const max_json_file_bytes = 64 * 1024 * 1024;
+const inline_stream_meta = "stream_chunk";
+
 // ─── Types ────────────────────────────────────────────────────────────────
 
 pub const ProjectStatus = enum { active, idle, archived };
@@ -106,10 +109,10 @@ pub const JsonProvider = struct {
     pub fn init(gpa: Allocator, base_dir: []const u8) !JsonProvider {
         const dir_owned = try gpa.dupe(u8, base_dir);
         errdefer gpa.free(dir_owned);
-        try std.fs.cwd().makePath(dir_owned);
+        try fsMakePath(dir_owned);
         const sessions_dir = try std.fs.path.join(gpa, &.{ dir_owned, "sessions" });
         defer gpa.free(sessions_dir);
-        try std.fs.cwd().makePath(sessions_dir);
+        try fsMakePath(sessions_dir);
         return .{ .gpa = gpa, .base_dir = dir_owned };
     }
 
@@ -126,6 +129,7 @@ pub const JsonProvider = struct {
     pub fn cleanupSeedData(self: *JsonProvider) !void {
         try cleanupSeedSessions(self.gpa, self.base_dir);
         try cleanupSeedProjects(self.gpa, self.base_dir);
+        try compactStoredSessions(self.gpa, self.base_dir);
     }
 
     // ── vtable ────
@@ -153,19 +157,22 @@ pub const JsonProvider = struct {
     fn listSessionsImpl(ptr: *anyopaque, a: Allocator, project_id: ?[]const u8) anyerror![]Session {
         const s = cast(ptr);
         const dir_path = try std.fs.path.join(a, &.{ s.base_dir, "sessions" });
-        var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        var threaded = std.Io.Threaded.init(a, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return &.{},
             else => return err,
         };
-        defer dir.close();
+        defer dir.close(io);
 
         var out: std.ArrayList(Session) = .empty;
         var it = dir.iterate();
-        while (try it.next()) |entry| {
+        while (try it.next(io)) |entry| {
             if (entry.kind != .file) continue;
             if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
             const full = try std.fs.path.join(a, &.{ dir_path, entry.name });
-            const session = try readJsonValue(Session, a, full);
+            const session = readSession(a, full) catch continue;
             if (project_id) |pid| if (!std.mem.eql(u8, session.project_id, pid)) continue;
             try out.append(a, session);
         }
@@ -182,11 +189,11 @@ pub const JsonProvider = struct {
     fn getSessionImpl(ptr: *anyopaque, a: Allocator, id: []const u8) anyerror!?Session {
         const s = cast(ptr);
         const path = try sessionPath(a, s.base_dir, id);
-        std.fs.cwd().access(path, .{}) catch |err| switch (err) {
+        fsAccess(path) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
         };
-        return try readJsonValue(Session, a, path);
+        return try readSession(a, path);
     }
 
     fn upsertProjectImpl(ptr: *anyopaque, p: Project) anyerror!void {
@@ -227,7 +234,7 @@ pub const JsonProvider = struct {
         var arena = std.heap.ArenaAllocator.init(s.gpa);
         defer arena.deinit();
         const path = try sessionPath(arena.allocator(), s.base_dir, session_id);
-        std.fs.cwd().deleteFile(path) catch |err| switch (err) {
+        fsDeleteFile(path) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return err,
         };
@@ -240,10 +247,7 @@ pub const JsonProvider = struct {
         const a = arena.allocator();
 
         var session = (try getSessionImpl(ptr, a, session_id)) orelse return error.FileNotFound;
-        const log = try a.alloc(LogEntry, session.log.len + 1);
-        @memcpy(log[0..session.log.len], session.log);
-        log[session.log.len] = entry;
-        session.log = log;
+        session.log = try appendLogEntry(a, session.log, entry);
         session.updated_at_ms = entry.timestamp_ms;
 
         const path = try sessionPath(a, s.base_dir, session_id);
@@ -252,6 +256,58 @@ pub const JsonProvider = struct {
 };
 
 // ─── I/O helpers ──────────────────────────────────────────────────────────
+
+fn fsMakePath(path: []const u8) !void {
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    try std.Io.Dir.cwd().createDirPath(threaded.io(), path);
+}
+
+fn fsAccess(path: []const u8) !void {
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    try std.Io.Dir.cwd().access(threaded.io(), path, .{});
+}
+
+fn fsDeleteFile(path: []const u8) !void {
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    try std.Io.Dir.cwd().deleteFile(threaded.io(), path);
+}
+
+fn fsReadFileAlloc(a: Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    return try std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, a, .limited(max_bytes));
+}
+
+fn fsWriteFile(path: []const u8, bytes: []const u8) !void {
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const temp_path = try std.fmt.allocPrint(std.heap.page_allocator, "{s}.tmp-{d}-{d}", .{ path, milliTimestamp(), std.Thread.getCurrentId() });
+    defer std.heap.page_allocator.free(temp_path);
+    errdefer std.Io.Dir.cwd().deleteFile(io, temp_path) catch {};
+
+    var file = try std.Io.Dir.cwd().createFile(io, temp_path, .{});
+    errdefer file.close(io);
+    try file.writeStreamingAll(io, bytes);
+    file.close(io);
+    try std.Io.Dir.rename(.cwd(), temp_path, .cwd(), path, io);
+}
+
+fn fsDeleteTree(path: []const u8) void {
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    std.Io.Dir.cwd().deleteTree(threaded.io(), path) catch {};
+}
+
+fn milliTimestamp() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+}
 
 fn projectsPath(a: Allocator, base: []const u8) ![]u8 {
     return try std.fs.path.join(a, &.{ base, "projects.json" });
@@ -332,7 +388,7 @@ fn deriveProjectDisplay(a: Allocator, id: []const u8) !ProjectDisplay {
         };
     }
 
-    const trimmed = std.mem.trimRight(u8, id, "/");
+    const trimmed = std.mem.trimEnd(u8, id, "/");
     const base = std.fs.path.basename(trimmed);
     const name = if (base.len > 0) base else trimmed;
     return .{
@@ -359,7 +415,7 @@ fn cleanupSeedSessions(gpa: Allocator, base_dir: []const u8) !void {
 
     for (seeded_session_ids) |id| {
         const path = try sessionPath(a, base_dir, id);
-        std.fs.cwd().deleteFile(path) catch |err| switch (err) {
+        fsDeleteFile(path) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return err,
         };
@@ -383,7 +439,7 @@ fn cleanupSeedProjects(gpa: Allocator, base_dir: []const u8) !void {
     }
 
     if (filtered.items.len == 0) {
-        std.fs.cwd().deleteFile(path) catch |err| switch (err) {
+        fsDeleteFile(path) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return err,
         };
@@ -399,25 +455,92 @@ fn isSeedProject(id: []const u8) bool {
     return false;
 }
 
+fn compactStoredSessions(gpa: Allocator, base_dir: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const dir_path = try std.fs.path.join(a, &.{ base_dir, "sessions" });
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(io);
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+        const full = try std.fs.path.join(a, &.{ dir_path, entry.name });
+        var session = readJsonValue(Session, a, full) catch continue;
+        const compacted = try compactLog(a, session.log);
+        if (compacted.len == session.log.len) continue;
+        session.log = compacted;
+        try writeJson(gpa, a, full, session);
+    }
+}
+
 fn readJsonSlice(comptime T: type, a: Allocator, path: []const u8) ![]T {
-    const data = try std.fs.cwd().readFileAlloc(a, path, 4 * 1024 * 1024);
+    const data = try fsReadFileAlloc(a, path, max_json_file_bytes);
     return try std.json.parseFromSliceLeaky([]T, a, data, .{});
 }
 
 fn readJsonValue(comptime T: type, a: Allocator, path: []const u8) !T {
-    const data = try std.fs.cwd().readFileAlloc(a, path, 4 * 1024 * 1024);
+    const data = try fsReadFileAlloc(a, path, max_json_file_bytes);
     return try std.json.parseFromSliceLeaky(T, a, data, .{});
+}
+
+fn readSession(a: Allocator, path: []const u8) !Session {
+    var session = try readJsonValue(Session, a, path);
+    session.log = try compactLog(a, session.log);
+    return session;
+}
+
+fn appendLogEntry(a: Allocator, log: []const LogEntry, entry: LogEntry) ![]LogEntry {
+    if (log.len > 0 and canCoalesceLogEntries(log[log.len - 1], entry)) {
+        const out = try a.alloc(LogEntry, log.len);
+        @memcpy(out, log);
+        const last = &out[out.len - 1];
+        last.content = try std.fmt.allocPrint(a, "{s}{s}", .{ last.content, entry.content });
+        last.timestamp_ms = entry.timestamp_ms;
+        return out;
+    }
+
+    const out = try a.alloc(LogEntry, log.len + 1);
+    @memcpy(out[0..log.len], log);
+    out[log.len] = entry;
+    return out;
+}
+
+fn compactLog(a: Allocator, log: []const LogEntry) ![]LogEntry {
+    var out: std.ArrayList(LogEntry) = .empty;
+    for (log) |entry| {
+        if (out.items.len > 0 and canCoalesceLogEntries(out.items[out.items.len - 1], entry)) {
+            const last = &out.items[out.items.len - 1];
+            last.content = try std.fmt.allocPrint(a, "{s}{s}", .{ last.content, entry.content });
+            last.timestamp_ms = entry.timestamp_ms;
+            continue;
+        }
+        try out.append(a, entry);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn canCoalesceLogEntries(left: LogEntry, right: LogEntry) bool {
+    return left.kind == right.kind and
+        std.mem.eql(u8, left.meta, inline_stream_meta) and
+        std.mem.eql(u8, right.meta, inline_stream_meta) and
+        left.attachments.len == 0 and
+        right.attachments.len == 0;
 }
 
 fn writeJson(gpa: Allocator, arena: Allocator, path: []const u8, value: anytype) !void {
     const bytes = try std.json.Stringify.valueAlloc(arena, value, .{ .whitespace = .indent_2 });
     _ = gpa;
-    // atomicFile takes a scratch buffer to back its writer.
-    var buf: [4096]u8 = undefined;
-    var af = try std.fs.cwd().atomicFile(path, .{ .write_buffer = &buf, .make_path = true });
-    defer af.deinit();
-    try af.file_writer.interface.writeAll(bytes);
-    try af.finish();
+    try fsWriteFile(path, bytes);
 }
 
 // ─── Seed ─────────────────────────────────────────────────────────────────
@@ -427,7 +550,7 @@ fn writeSeed(p: *JsonProvider) !void {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const now = std.time.milliTimestamp();
+    const now = milliTimestamp();
     const min = std.time.ms_per_min;
 
     const projects = [_]Project{
@@ -556,7 +679,7 @@ fn writeSeed(p: *JsonProvider) !void {
 test "json round-trip projects + sessions" {
     const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-state" });
     defer std.testing.allocator.free(tmp_base);
-    std.fs.cwd().deleteTree(tmp_base) catch {};
+    fsDeleteTree(tmp_base);
 
     var jp = try JsonProvider.init(std.testing.allocator, tmp_base);
     defer jp.deinit();
@@ -624,10 +747,46 @@ test "json round-trip projects + sessions" {
     try std.testing.expect(std.mem.eql(u8, sessions[0].project_id, "~/workspace/atelier"));
 }
 
+test "append log coalesces inline stream chunks" {
+    const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-coalesce" });
+    defer std.testing.allocator.free(tmp_base);
+    fsDeleteTree(tmp_base);
+
+    var jp = try JsonProvider.init(std.testing.allocator, tmp_base);
+    defer jp.deinit();
+    const sp = jp.provider();
+
+    try sp.createSession(.{
+        .id = "t1",
+        .project_id = "x",
+        .title = "t",
+        .model = "opus-4.6",
+        .backend = "mock",
+        .branch = "main",
+        .status = .running,
+        .status_text = "",
+        .progress = 0,
+        .started_at_ms = 0,
+        .updated_at_ms = 0,
+        .tokens = 0,
+        .log = &.{},
+    });
+
+    try sp.appendLog("t1", .{ .timestamp_ms = 1, .kind = .agent, .content = "hel", .meta = inline_stream_meta });
+    try sp.appendLog("t1", .{ .timestamp_ms = 2, .kind = .agent, .content = "lo", .meta = inline_stream_meta });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const s = (try sp.getSession(arena.allocator(), "t1")) orelse return error.TestMissingSession;
+    try std.testing.expectEqual(@as(usize, 1), s.log.len);
+    try std.testing.expectEqualStrings("hello", s.log[0].content);
+    try std.testing.expectEqual(@as(i64, 2), s.updated_at_ms);
+}
+
 test "append log persists" {
     const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-append" });
     defer std.testing.allocator.free(tmp_base);
-    std.fs.cwd().deleteTree(tmp_base) catch {};
+    fsDeleteTree(tmp_base);
 
     var jp = try JsonProvider.init(std.testing.allocator, tmp_base);
     defer jp.deinit();
@@ -667,7 +826,7 @@ test "append log persists" {
 test "append log persists attachment summaries" {
     const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-append-attachments" });
     defer std.testing.allocator.free(tmp_base);
-    std.fs.cwd().deleteTree(tmp_base) catch {};
+    fsDeleteTree(tmp_base);
 
     var jp = try JsonProvider.init(std.testing.allocator, tmp_base);
     defer jp.deinit();
@@ -711,7 +870,7 @@ test "append log persists attachment summaries" {
 test "delete session removes persisted json" {
     const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-delete" });
     defer std.testing.allocator.free(tmp_base);
-    std.fs.cwd().deleteTree(tmp_base) catch {};
+    fsDeleteTree(tmp_base);
 
     var jp = try JsonProvider.init(std.testing.allocator, tmp_base);
     defer jp.deinit();
@@ -742,7 +901,7 @@ test "delete session removes persisted json" {
 test "cleanup seed data removes known placeholder files" {
     const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-cleanup" });
     defer std.testing.allocator.free(tmp_base);
-    std.fs.cwd().deleteTree(tmp_base) catch {};
+    fsDeleteTree(tmp_base);
 
     var jp = try JsonProvider.init(std.testing.allocator, tmp_base);
     defer jp.deinit();

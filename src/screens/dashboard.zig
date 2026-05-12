@@ -40,7 +40,7 @@ pub fn compute(
     var active: u32 = 0;
     var today: u32 = 0;
     var tokens: u64 = 0;
-    const now_ms = std.time.milliTimestamp();
+    const now_ms = milliTimestamp();
     const day_ms: i64 = 24 * 60 * 60 * 1000;
     for (sessions) |s| {
         if (s.status == .running) active += 1;
@@ -49,7 +49,7 @@ pub fn compute(
     }
 
     return .{
-        .greeting = greetingFor(std.time.timestamp()),
+        .greeting = greetingFor(@divTrunc(milliTimestamp(), 1000)),
         .user_display = user_display,
         .user_initials = user_initials,
         .active_agents = active,
@@ -611,7 +611,7 @@ fn drawSessionTrack(card: vaxis.Window, x: u16, y: u16, w: u16, ratio: f32, p: t
 }
 
 fn runtimeLabel(a: std.mem.Allocator, s: state.Session) ![]const u8 {
-    const now = std.time.milliTimestamp();
+    const now = milliTimestamp();
     const ms_elapsed = @max(now - s.started_at_ms, 0);
     const min_ms: i64 = 60 * 1000;
     const hour_ms: i64 = 60 * min_ms;
@@ -711,7 +711,7 @@ fn drawProjectCard(a: std.mem.Allocator, body: vaxis.Window, x: u16, y: u16, w: 
 }
 
 fn relativeTouchedLabel(a: std.mem.Allocator, touched_at_ms: i64) ![]const u8 {
-    const delta_ms = @max(std.time.milliTimestamp() - touched_at_ms, 0);
+    const delta_ms = @max(milliTimestamp() - touched_at_ms, 0);
     const min_ms: i64 = 60 * 1000;
     const hour_ms: i64 = 60 * min_ms;
     const day_ms: i64 = 24 * hour_ms;
@@ -834,7 +834,7 @@ test "clippedText truncates without exceeding target width" {
 
 test "runtimeLabel uses compact hour format" {
     const a = std.testing.allocator;
-    const now = std.time.milliTimestamp();
+    const now = milliTimestamp();
     const s: state.Session = .{
         .id = "s",
         .project_id = "sqlv",
@@ -857,7 +857,7 @@ test "runtimeLabel uses compact hour format" {
 
 test "relativeTouchedLabel uses compact units" {
     const a = std.testing.allocator;
-    const now = std.time.milliTimestamp();
+    const now = milliTimestamp();
 
     const minutes = try relativeTouchedLabel(a, now - 5 * 60 * 1000);
     defer a.free(minutes);
@@ -866,4 +866,10 @@ test "relativeTouchedLabel uses compact units" {
     const hours = try relativeTouchedLabel(a, now - 3 * 60 * 60 * 1000);
     defer a.free(hours);
     try std.testing.expectEqualStrings("touched 3h ago", hours);
+}
+
+fn milliTimestamp() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
 }

@@ -81,6 +81,7 @@ pub const AgentRuntime = struct {
 
 pub const Agents = struct {
     default: []const u8 = "claude",
+    cancel_double_press_ms: u32 = 200,
     claude: AgentRuntime = .{ .bin = "claude" },
     codex: AgentRuntime = .{ .bin = "codex" },
     opencode: AgentRuntime = .{ .bin = "opencode" },
@@ -170,9 +171,7 @@ pub const LoadError = error{
     InvalidKeyBinding,
     DuplicateBinding,
     UnknownAction,
-} || std.fs.File.OpenError || std.fs.File.ReadError || std.fs.File.WriteError ||
-    std.fs.Dir.OpenError || std.fs.Dir.MakeError || std.fs.Dir.StatError ||
-    std.mem.Allocator.Error;
+} || std.mem.Allocator.Error || anyerror;
 
 /// The default config that ships inside the binary. Kept in sync with
 /// `config.example.yaml` — copied verbatim to `~/.atelier/config.yaml` on
@@ -187,15 +186,20 @@ pub fn load(gpa: std.mem.Allocator) !Config {
     defer gpa.free(path.full);
     defer gpa.free(path.dir);
 
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
     // First run: create the dir and write defaults.
-    std.fs.cwd().access(path.full, .{}) catch {
-        try std.fs.cwd().makePath(path.dir);
-        var f = try std.fs.cwd().createFile(path.full, .{});
-        defer f.close();
-        try f.writeAll(example_yaml);
+    cwd.access(io, path.full, .{}) catch {
+        try cwd.createDirPath(io, path.dir);
+        var f = try cwd.createFile(io, path.full, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, example_yaml);
     };
 
-    const source = try std.fs.cwd().readFileAlloc(gpa, path.full, 1 * 1024 * 1024);
+    const source = try cwd.readFileAlloc(io, path.full, gpa, .limited(1 * 1024 * 1024));
     defer gpa.free(source);
 
     return try parse(gpa, source);
@@ -221,7 +225,7 @@ pub fn parse(gpa: std.mem.Allocator, source: []const u8) !Config {
     defer parsed.deinit(gpa);
     parsed.load(gpa) catch |err| {
         if (err == error.ParseFailure) {
-            parsed.parse_errors.renderToStdErr(.{ .ttyconf = .no_color });
+            std.log.err("config: YAML parse failure", .{});
         }
         return err;
     };
@@ -288,6 +292,9 @@ fn applyAgents(a: std.mem.Allocator, agents: *Agents, v: yaml.Yaml.Value) !void 
     if (m.get("default")) |x| if (x.asScalar()) |s| {
         agents.default = try a.dupe(u8, s);
     };
+    if (m.get("cancel_double_press_ms")) |x| if (x.asScalar()) |s| {
+        agents.cancel_double_press_ms = std.fmt.parseInt(u32, s, 10) catch agents.cancel_double_press_ms;
+    };
     if (m.get("claude")) |x| try applyAgentRuntime(a, &agents.claude, x);
     if (m.get("codex")) |x| try applyAgentRuntime(a, &agents.codex, x);
     if (m.get("opencode")) |x| try applyAgentRuntime(a, &agents.opencode, x);
@@ -296,14 +303,25 @@ fn applyAgents(a: std.mem.Allocator, agents: *Agents, v: yaml.Yaml.Value) !void 
 
 fn applyAgentRuntime(a: std.mem.Allocator, runtime: *AgentRuntime, v: yaml.Yaml.Value) !void {
     if (v.asScalar()) |s| {
-        runtime.bin = try a.dupe(u8, s);
+        runtime.bin = try dupeMaybeExpandHome(a, s);
         return;
     }
     const m = v.asMap() orelse return;
     if (m.get("bin")) |x| if (x.asScalar()) |s| {
-        runtime.bin = try a.dupe(u8, s);
+        runtime.bin = try dupeMaybeExpandHome(a, s);
     };
     if (m.get("args")) |x| runtime.args = try parseStringList(a, x);
+}
+
+fn dupeMaybeExpandHome(a: std.mem.Allocator, s: []const u8) ![]u8 {
+    const is_home = std.mem.eql(u8, s, "~");
+    const is_home_child = std.mem.startsWith(u8, s, "~/");
+    if (!is_home and !is_home_child) return a.dupe(u8, s);
+
+    const home = if (std.c.getenv("HOME")) |h| std.mem.span(h) else return a.dupe(u8, s);
+
+    if (is_home) return a.dupe(u8, home);
+    return std.fs.path.join(a, &.{ home, s[2..] });
 }
 
 fn parseStringList(a: std.mem.Allocator, v: yaml.Yaml.Value) ![]const []const u8 {
@@ -451,7 +469,7 @@ pub const ResolvedPath = struct {
 };
 
 pub fn resolveConfigPath(gpa: std.mem.Allocator) !ResolvedPath {
-    const home = std.posix.getenv("HOME") orelse return error.AccessDenied;
+    const home = std.mem.span(std.c.getenv("HOME") orelse return error.AccessDenied);
     const dir = try std.fs.path.join(gpa, &.{ home, ".atelier" });
     errdefer gpa.free(dir);
     const full = try std.fs.path.join(gpa, &.{ dir, "config.yaml" });
@@ -464,6 +482,7 @@ test "parses agent defaults and runtime overrides" {
     const src =
         \\agents:
         \\  default: pi
+        \\  cancel_double_press_ms: 350
         \\  codex:
         \\    bin: codex-nightly
         \\    args: ["exec", "--skip-git-repo-check"]
@@ -473,6 +492,7 @@ test "parses agent defaults and runtime overrides" {
     var cfg = try parse(std.testing.allocator, src);
     defer cfg.deinit();
     try std.testing.expectEqualStrings("pi", cfg.agents.default);
+    try std.testing.expectEqual(@as(u32, 350), cfg.agents.cancel_double_press_ms);
     try std.testing.expectEqualStrings("codex-nightly", cfg.agents.codex.bin);
     try std.testing.expectEqual(@as(usize, 2), cfg.agents.codex.args.len);
     try std.testing.expectEqualStrings("--skip-git-repo-check", cfg.agents.codex.args[1]);

@@ -47,7 +47,7 @@ pub const Adapter = struct {
         session_id: []const u8,
         prompt: []const u8,
     ) anyerror!void {
-        try runScripted(sp, session_id, prompt, std.time.milliTimestamp());
+        try runScripted(sp, session_id, prompt, milliTimestamp());
     }
 };
 
@@ -71,4 +71,10 @@ pub fn runScripted(
             .meta = step.meta,
         });
     }
+}
+
+fn milliTimestamp() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
 }

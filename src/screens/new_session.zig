@@ -223,10 +223,10 @@ pub fn buildSubmission(a: std.mem.Allocator, s: *State) !BuildSubmission {
     const trimmed_task = std.mem.trim(u8, task_text, " \t\r\n");
 
     const m = models[s.selected_model];
-    const now = std.time.milliTimestamp();
+    const now = milliTimestamp();
 
     var id_buf: [32]u8 = undefined;
-    const id = try std.fmt.bufPrint(&id_buf, "s-{x}", .{std.crypto.random.int(u32)});
+    const id = try std.fmt.bufPrint(&id_buf, "s-{x}", .{@as(u64, @intCast(now))});
 
     return .{
         .session = .{
@@ -644,4 +644,10 @@ test "buildSubmission leaves blank initial task unsent" {
     try std.testing.expectEqualStrings("", built.initial_task);
     try std.testing.expectEqualStrings("", built.session.status_text);
     try std.testing.expectEqual(@as(usize, 0), built.session.log.len);
+}
+
+fn milliTimestamp() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
 }

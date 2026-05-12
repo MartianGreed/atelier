@@ -28,7 +28,7 @@ const planning_prompt_header =
 /// normal prompt. This strips the command so backend CLIs never receive a
 /// native, agent-specific `/plan` command.
 pub fn planCommandBody(raw: []const u8) ?[]const u8 {
-    const trimmed_left = std.mem.trimLeft(u8, raw, " \t\r\n");
+    const trimmed_left = std.mem.trimStart(u8, raw, " \t\r\n");
     if (!std.mem.startsWith(u8, trimmed_left, plan_command)) return null;
     if (trimmed_left.len > plan_command.len and !std.ascii.isWhitespace(trimmed_left[plan_command.len])) return null;
     if (trimmed_left.len == plan_command.len) return "";
@@ -76,7 +76,7 @@ pub fn appendUserTurn(
     attachments: []const state.LogAttachment,
 ) !void {
     try sp.appendLog(session_id, .{
-        .timestamp_ms = std.time.milliTimestamp(),
+        .timestamp_ms = milliTimestamp(),
         .kind = .user,
         .content = content,
         .meta = "",
@@ -94,7 +94,7 @@ pub fn appendAgentLine(
     meta: []const u8,
 ) void {
     sp.appendLog(session_id, .{
-        .timestamp_ms = std.time.milliTimestamp(),
+        .timestamp_ms = milliTimestamp(),
         .kind = kind,
         .content = content,
         .meta = meta,
@@ -119,4 +119,10 @@ test "compose planning prompt uses universal atelier instructions" {
     try std.testing.expect(std.mem.indexOf(u8, prompt, "universal for every agent backend") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "Do not rely on any agent-specific planning mode") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "User request:\nrefactor auth") != null);
+}
+
+fn milliTimestamp() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
 }

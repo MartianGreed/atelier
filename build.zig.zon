@@ -33,18 +33,18 @@
     // internet connectivity.
     .dependencies = .{
         .vaxis = .{
-            .url = "git+https://github.com/rockorager/libvaxis#b58ae3a2fa16b3b7f11d2a7297c73a1e839d035b",
-            .hash = "vaxis-0.5.1-BWNV_DalCQA3qQzAHjsNuYuoLt_lut3TmN-iGkC9xJoo",
+            .url = "git+https://github.com/rockorager/libvaxis#e090d3baecd4b136a3ab95532e4219a3ece81616",
+            .hash = "vaxis-0.6.0-BWNV_EDwCQCjOpS8iRYzYxjh2tTeiOU0KJ8LaWbfYZvG",
         },
         .yaml = .{
-            .url = "https://github.com/kubkon/zig-yaml/archive/refs/tags/0.2.0.tar.gz",
-            .hash = "zig_yaml-0.2.0-C1161pmrAgC_rL9WzjvgNg7HnmyAMwHsG3Sre0F4haPI",
+            .path = "vendor/zig_yaml",
         },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
+        "vendor",
         // For example...
         //"LICENSE",
         //"README.md",

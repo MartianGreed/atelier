@@ -86,13 +86,9 @@ fn printHelp() void {
     std.debug.print("{s}", .{text});
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len >= 2) {
         const cmd = args[1];
@@ -134,10 +130,10 @@ pub fn main() !void {
     try jp.cleanupSeedData();
     const provider = jp.provider();
 
-    try runTui(allocator, &cfg, provider);
+    try runTui(init.io, allocator, init.environ_map, &cfg, provider);
 }
 
-fn runConfigSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void {
+fn runConfigSubcommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     if (args.len == 0 or isHelp(args[0])) {
         std.debug.print(
             \\atelier config — inspect and validate the user config
@@ -173,7 +169,7 @@ fn runConfigSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void
     std.debug.print("unknown subcommand: {s}\n", .{args[0]});
 }
 
-fn runStateSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void {
+fn runStateSubcommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     if (args.len == 0 or isHelp(args[0])) {
         std.debug.print(
             \\atelier state — inspect the on-disk state
@@ -206,7 +202,7 @@ fn runStateSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void 
     std.debug.print("ok: {d} projects, {d} sessions\n", .{ projects.len, sessions.len });
 }
 
-fn runAgentsSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void {
+fn runAgentsSubcommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     if (args.len >= 1 and isHelp(args[0])) {
         std.debug.print(
             \\atelier agents — probe installed coding-agent CLIs via `--version`
@@ -245,12 +241,12 @@ fn runAgentsSubcommand(allocator: std.mem.Allocator, args: []const [:0]u8) !void
     }
 }
 
-fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.StateProvider) !void {
+fn runTui(io: std.Io, allocator: std.mem.Allocator, env_map: *std.process.Environ.Map, cfg: *const config.Config, sp: state.StateProvider) !void {
     var tty_buffer: [4096]u8 = undefined;
-    var tty = try vaxis.Tty.init(&tty_buffer);
+    var tty = try vaxis.Tty.init(io, &tty_buffer);
     defer tty.deinit();
 
-    var vx = try vaxis.init(allocator, .{
+    var vx = try vaxis.init(io, allocator, env_map, .{
         .kitty_keyboard_flags = .{
             .disambiguate = true,
             .report_alternate_keys = true,
@@ -260,17 +256,17 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
     });
     defer vx.deinit(allocator, tty.writer());
 
-    var loop: vaxis.Loop(Event) = .{ .tty = &tty, .vaxis = &vx };
-    try loop.init();
+    var loop = vaxis.Loop(Event).init(io, &tty, &vx);
+    try loop.installResizeHandler();
     try loop.start();
     defer loop.stop();
 
     try vx.enterAltScreen(tty.writer());
-    try vx.queryTerminal(tty.writer(), 1 * std.time.ns_per_s);
+    try vx.queryTerminal(tty.writer(), .fromSeconds(1));
     try vx.setBracketedPaste(tty.writer(), true);
 
     const p = theme.default;
-    const user_name = std.posix.getenv("USER") orelse "user";
+    const user_name = if (std.c.getenv("USER")) |u| std.mem.span(u) else "user";
 
     var route: Route = .dashboard;
     var ns = new_session.State.init(allocator);
@@ -289,7 +285,7 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
     var toast_until_ms: i64 = 0;
     const toast_ms: i64 = 2000;
     var key_debug_buf: [256]u8 = undefined;
-    const debug_keys_enabled = std.posix.getenv("ATELIER_DEBUG_KEYS") != null;
+    const debug_keys_enabled = std.c.getenv("ATELIER_DEBUG_KEYS") != null;
 
     var mock_adapter = mock.Adapter.init(allocator);
     var claude_a = cli_adapter.Adapter.init(allocator, .claude, cfg.agents.claude.bin, cfg.agents.claude.args);
@@ -301,6 +297,7 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
     defer if (current_session_id) |id| allocator.free(id);
     var pending_turn: ?PendingTurn = null;
     defer clearPendingTurn(allocator, &pending_turn);
+    var pending_cancel_esc_ms: ?i64 = null;
     var tick_phase: u32 = 0;
     var bracketed_paste_active = false;
     var bracketed_paste: std.ArrayList(u8) = .empty;
@@ -319,7 +316,7 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
     }
 
     tui_loop: while (true) {
-        const event = loop.nextEvent();
+        const event = try loop.nextEvent();
         switch (event) {
             .key_press => |key| key_handled: {
                 if (bracketed_paste_active) {
@@ -437,33 +434,54 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
                                 current_session_id = launch.launched_id;
                                 clearPendingTurn(allocator, &pending_turn);
                                 pending_turn = launch.pending_turn;
-                                if (pending_turn != null) loop.postEvent(.start_pending_turn);
+                                if (pending_turn != null) loop.postEvent(.start_pending_turn) catch {};
                                 ss.reset();
                                 route = .session;
                             },
                         }
                     },
                     .session => {
-                        if (ss.mode == .insert and key.matches(vaxis.Key.escape, .{}) and currentSessionBusy(allocator, sp, current_session_id, pending_turn)) {
-                            const canceled = cancelActiveTurn(
-                                sp,
-                                current_session_id,
-                                allocator,
-                                &pending_turn,
-                                &claude_a,
-                                &codex_a,
-                                &opencode_a,
-                                &pi_a,
+                        if (key.matches(vaxis.Key.escape, .{})) {
+                            const cancel_action = escCancelAction(
+                                &pending_cancel_esc_ms,
+                                milliTimestamp(),
+                                cfg.agents.cancel_double_press_ms,
+                                currentSessionBusy(allocator, sp, current_session_id, pending_turn),
+                                ss.mode == .insert,
                             );
-                            if (canceled) {
-                                setToast(&toast_text, &toast_until_ms, toast_ms, "Agent request canceled");
-                            } else {
-                                setToast(&toast_text, &toast_until_ms, toast_ms, "No active request to cancel");
+                            switch (cancel_action) {
+                                .none => {},
+                                .arm => setToast(&toast_text, &toast_until_ms, toast_ms, "Press Esc again to cancel request"),
+                                .cancel => {
+                                    const canceled = cancelActiveTurn(
+                                        sp,
+                                        current_session_id,
+                                        allocator,
+                                        &pending_turn,
+                                        &claude_a,
+                                        &codex_a,
+                                        &opencode_a,
+                                        &pi_a,
+                                    );
+                                    if (canceled) {
+                                        setToast(&toast_text, &toast_until_ms, toast_ms, "Agent request canceled");
+                                    } else {
+                                        setToast(&toast_text, &toast_until_ms, toast_ms, "No active request to cancel");
+                                    }
+                                    break :key_handled;
+                                },
                             }
-                            break :key_handled;
+                        } else {
+                            pending_cancel_esc_ms = null;
                         }
 
-                        const r = session_screen.handleKey(&ss, key, cfg) catch continue;
+                        var key_arena = std.heap.ArenaAllocator.init(allocator);
+                        defer key_arena.deinit();
+                        const key_session: ?state.Session = if (current_session_id) |id|
+                            sp.getSession(key_arena.allocator(), id) catch null
+                        else
+                            null;
+                        const r = session_screen.handleKeyWithSession(&ss, key, cfg, key_session) catch continue;
                         switch (r) {
                             .none => {},
                             .back => route = .dashboard,
@@ -660,7 +678,7 @@ fn runTui(allocator: std.mem.Allocator, cfg: *const config.Config, sp: state.Sta
         }
 
         // Expire stale toast based on the wall clock in case no key arrived.
-        if (toast_text.len > 0 and std.time.milliTimestamp() > toast_until_ms) {
+        if (toast_text.len > 0 and milliTimestamp() > toast_until_ms) {
             toast_text = "";
         }
 
@@ -775,7 +793,47 @@ fn scopeFor(route: Route) config.Scope {
 
 fn setToast(dest: *[]const u8, until_ms: *i64, duration_ms: i64, msg: []const u8) void {
     dest.* = msg;
-    until_ms.* = std.time.milliTimestamp() + duration_ms;
+    until_ms.* = milliTimestamp() + duration_ms;
+}
+
+fn milliTimestamp() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+}
+
+const EscCancelAction = enum { none, arm, cancel };
+
+fn escCancelAction(last_ms: *?i64, now_ms: i64, window_ms: u32, busy: bool, insert_mode: bool) EscCancelAction {
+    if (!busy) {
+        last_ms.* = null;
+        return .none;
+    }
+
+    if (last_ms.*) |last| {
+        const elapsed = now_ms - last;
+        if (elapsed >= 0 and elapsed <= @as(i64, @intCast(window_ms))) {
+            last_ms.* = null;
+            return .cancel;
+        }
+        last_ms.* = null;
+    }
+
+    if (insert_mode) {
+        last_ms.* = now_ms;
+        return .arm;
+    }
+    return .none;
+}
+
+fn confirmCancelEsc(last_ms: *?i64, now_ms: i64, window_ms: u32) bool {
+    return escCancelAction(last_ms, now_ms, window_ms, true, true) == .cancel;
+}
+
+fn fsDeleteTree(path: []const u8) void {
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    std.Io.Dir.cwd().deleteTree(threaded.io(), path) catch {};
 }
 
 fn screenOwnsKeyBeforeGlobal(route: Route, ns: *const new_session.State, ss: *const session_screen.State, key: vaxis.Key) bool {
@@ -992,10 +1050,18 @@ const TickThreadCtx = struct {
 
 fn tickThreadMain(ctx: *TickThreadCtx) void {
     while (!ctx.stop.load(.acquire)) {
-        std.Thread.sleep(ctx.interval_ns);
+        sleepNs(ctx.interval_ns);
         if (ctx.stop.load(.acquire)) break;
-        _ = ctx.loop.tryPostEvent(.tick);
+        _ = ctx.loop.tryPostEvent(.tick) catch false;
     }
+}
+
+fn sleepNs(ns: u64) void {
+    var ts: std.c.timespec = .{
+        .sec = @intCast(ns / std.time.ns_per_s),
+        .nsec = @intCast(ns % std.time.ns_per_s),
+    };
+    while (std.c.nanosleep(&ts, &ts) != 0) {}
 }
 
 fn clearOwnedPendingTurn(a: std.mem.Allocator, turn: PendingTurn) void {
@@ -1184,6 +1250,30 @@ fn capitalizeOwned(a: std.mem.Allocator, name: []const u8) ![]const u8 {
     return buf;
 }
 
+test "cancel confirmation requires two escapes within window" {
+    var last: ?i64 = null;
+    try std.testing.expect(!confirmCancelEsc(&last, 1_000, 200));
+    try std.testing.expectEqual(@as(?i64, 1_000), last);
+    try std.testing.expect(confirmCancelEsc(&last, 1_150, 200));
+    try std.testing.expect(last == null);
+
+    try std.testing.expect(!confirmCancelEsc(&last, 2_000, 200));
+    try std.testing.expect(!confirmCancelEsc(&last, 2_250, 200));
+    try std.testing.expectEqual(@as(?i64, 2_250), last);
+}
+
+test "busy insert escape arms cancellation but still reaches normal mode handler" {
+    var last: ?i64 = null;
+    try std.testing.expectEqual(EscCancelAction.arm, escCancelAction(&last, 1_000, 200, true, true));
+    try std.testing.expectEqual(@as(?i64, 1_000), last);
+    try std.testing.expectEqual(EscCancelAction.cancel, escCancelAction(&last, 1_150, 200, true, false));
+    try std.testing.expect(last == null);
+
+    try std.testing.expectEqual(EscCancelAction.arm, escCancelAction(&last, 2_000, 200, true, true));
+    try std.testing.expectEqual(EscCancelAction.none, escCancelAction(&last, 2_250, 200, true, false));
+    try std.testing.expect(last == null);
+}
+
 test "session insert mode keeps prompt keys ahead of global shortcuts" {
     var ns = new_session.State.init(std.testing.allocator);
     defer ns.deinit();
@@ -1228,7 +1318,7 @@ test "new session text fields keep typing keys ahead of global shortcuts" {
 test "prepareNewSessionLaunch defers initial task dispatch" {
     const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-launch-new-session" });
     defer std.testing.allocator.free(tmp_base);
-    std.fs.cwd().deleteTree(tmp_base) catch {};
+    fsDeleteTree(tmp_base);
 
     var jp = try state.JsonProvider.init(std.testing.allocator, tmp_base);
     defer jp.deinit();
@@ -1269,7 +1359,7 @@ test "prepareNewSessionLaunch defers initial task dispatch" {
 test "startPendingTurn sends initial task through backend once" {
     const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-start-pending-turn" });
     defer std.testing.allocator.free(tmp_base);
-    std.fs.cwd().deleteTree(tmp_base) catch {};
+    fsDeleteTree(tmp_base);
 
     var jp = try state.JsonProvider.init(std.testing.allocator, tmp_base);
     defer jp.deinit();
@@ -1306,9 +1396,9 @@ test "startPendingTurn sends initial task through backend once" {
 
     try startPendingTurn(std.testing.allocator, sp, &mock_adapter, &claude_a, &codex_a, &opencode_a, &pi_a, turn);
 
-    const deadline_ns = std.time.nanoTimestamp() + (2 * std.time.ns_per_s);
+    const deadline_ns = nanoTimestamp() + (2 * std.time.ns_per_s);
     var saw_expected_log = false;
-    while (std.time.nanoTimestamp() < deadline_ns) {
+    while (nanoTimestamp() < deadline_ns) {
         var read_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         const maybe_loaded = try sp.getSession(read_arena.allocator(), "s-new-1");
         if (maybe_loaded) |loaded| {
@@ -1319,7 +1409,7 @@ test "startPendingTurn sends initial task through backend once" {
             }
         }
         read_arena.deinit();
-        std.Thread.sleep(10 * std.time.ns_per_ms);
+        try std.Io.sleep(std.testing.io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
     }
 
     var read_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1341,7 +1431,7 @@ test "startPendingTurn sends initial task through backend once" {
 test "prepareNewSessionLaunch with blank initial task only creates session" {
     const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-launch-new-session-blank" });
     defer std.testing.allocator.free(tmp_base);
-    std.fs.cwd().deleteTree(tmp_base) catch {};
+    fsDeleteTree(tmp_base);
 
     var jp = try state.JsonProvider.init(std.testing.allocator, tmp_base);
     defer jp.deinit();
@@ -1375,4 +1465,10 @@ test "prepareNewSessionLaunch with blank initial task only creates session" {
     defer read_arena.deinit();
     const session = (try sp.getSession(read_arena.allocator(), "s-new-blank")) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 0), session.log.len);
+}
+
+fn nanoTimestamp() i128 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+    return @as(i128, @intCast(ts.sec)) * std.time.ns_per_s + @as(i128, @intCast(ts.nsec));
 }

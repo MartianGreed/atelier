@@ -33,7 +33,7 @@ pub const Registry = struct {
     /// Return the cached availability of `bin`, or run a fresh probe if the
     /// cache is missing or expired.
     pub fn probe(self: *Registry, bin: []const u8) !Availability {
-        const now = std.time.milliTimestamp();
+        const now = milliTimestamp();
         if (self.entries.get(bin)) |a| {
             if (now - a.checked_at_ms < self.ttl_ms) return a;
         }
@@ -54,12 +54,22 @@ pub const Registry = struct {
     }
 };
 
+fn milliTimestamp() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+}
+
 fn runProbe(gpa: std.mem.Allocator, bin: []const u8, now: i64) !Availability {
     const argv = [_][]const u8{ bin, "--version" };
-    const result = std.process.Child.run(.{
-        .allocator = gpa,
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const result = std.process.run(gpa, io, .{
         .argv = &argv,
-        .max_output_bytes = 4096,
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
     }) catch |err| switch (err) {
         error.FileNotFound => return .{
             .installed = false,
@@ -75,7 +85,7 @@ fn runProbe(gpa: std.mem.Allocator, bin: []const u8, now: i64) !Availability {
     gpa.free(result.stdout);
 
     const installed = switch (result.term) {
-        .Exited => |code| code == 0,
+        .exited => |code| code == 0,
         else => false,
     };
 

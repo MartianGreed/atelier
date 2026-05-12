@@ -43,7 +43,7 @@ pub const Adapter = struct {
     kind: Kind,
     bin: []const u8,
     extra_args: []const []const u8,
-    active_mutex: std.Thread.Mutex = .{},
+    active_mutex: std.Io.Mutex = .init,
     active: std.StringHashMap(ActiveProcess),
 
     pub fn init(gpa: std.mem.Allocator, kind: Kind, bin: []const u8, extra_args: []const []const u8) Adapter {
@@ -51,16 +51,16 @@ pub const Adapter = struct {
     }
 
     pub fn deinit(self: *Adapter) void {
-        self.active_mutex.lock();
-        defer self.active_mutex.unlock();
+        std.Io.Threaded.mutexLock(&self.active_mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.active_mutex);
         var it = self.active.iterator();
         while (it.next()) |e| self.gpa.free(e.key_ptr.*);
         self.active.deinit();
     }
 
     pub fn cancelSession(self: *Adapter, session_id: []const u8) bool {
-        self.active_mutex.lock();
-        defer self.active_mutex.unlock();
+        std.Io.Threaded.mutexLock(&self.active_mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.active_mutex);
         const e = self.active.getEntry(session_id) orelse return false;
         e.value_ptr.cancelled = true;
         signalTerminate(e.value_ptr.id) catch |err| {
@@ -70,8 +70,8 @@ pub const Adapter = struct {
     }
 
     fn registerActive(self: *Adapter, session_id: []const u8, id: std.process.Child.Id) !void {
-        self.active_mutex.lock();
-        defer self.active_mutex.unlock();
+        std.Io.Threaded.mutexLock(&self.active_mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.active_mutex);
         if (self.active.getEntry(session_id)) |e| {
             e.value_ptr.* = .{ .id = id };
             return;
@@ -81,15 +81,15 @@ pub const Adapter = struct {
     }
 
     fn isCancelled(self: *Adapter, session_id: []const u8) bool {
-        self.active_mutex.lock();
-        defer self.active_mutex.unlock();
+        std.Io.Threaded.mutexLock(&self.active_mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.active_mutex);
         const e = self.active.getEntry(session_id) orelse return false;
         return e.value_ptr.cancelled;
     }
 
     fn unregisterActive(self: *Adapter, session_id: []const u8) bool {
-        self.active_mutex.lock();
-        defer self.active_mutex.unlock();
+        std.Io.Threaded.mutexLock(&self.active_mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.active_mutex);
         const kv = self.active.fetchRemove(session_id) orelse return false;
         defer self.gpa.free(kv.key);
         return kv.value.cancelled;
@@ -171,41 +171,52 @@ fn dupeArgs(gpa: std.mem.Allocator, src: []const []const u8) ![][]u8 {
 fn workerMain(ctx: *Ctx) void {
     defer ctx.deinit();
 
+    var threaded = std.Io.Threaded.init(ctx.gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(ctx.gpa);
     buildArgv(ctx, &argv) catch return;
 
-    var child = std.process.Child.init(argv.items, ctx.gpa);
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Ignore;
+    var wrapped_argv: std.ArrayList([]const u8) = .empty;
+    defer wrapped_argv.deinit(ctx.gpa);
+    var path_assignment: ?[]u8 = null;
+    defer if (path_assignment) |s| ctx.gpa.free(s);
 
-    child.spawn() catch |err| {
+    const child_argv = if (piEnvWrappedArgv(ctx, io, argv.items, &wrapped_argv, &path_assignment) catch null) |items| items else argv.items;
+
+    var child = std.process.spawn(io, .{
+        .argv = child_argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    }) catch |err| {
         var buf: [64]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "(failed to spawn {s})", .{@tagName(ctx.kind)}) catch "(failed to spawn backend)";
         runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, msg, @errorName(err));
         return;
     };
-    errdefer _ = child.kill() catch {};
-    ctx.adapter.registerActive(ctx.session_id, child.id) catch |err| {
-        _ = child.kill() catch {};
+    errdefer child.kill(io);
+    ctx.adapter.registerActive(ctx.session_id, child.id.?) catch |err| {
+        child.kill(io);
         runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "(failed to track backend process)", @errorName(err));
         return;
     };
 
     const stdout = child.stdout orelse {
         runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "(no stdout from child)", "");
-        _ = child.wait() catch {};
+        _ = child.wait(io) catch {};
         return;
     };
 
-    streamStdout(ctx, stdout) catch |err| {
+    streamStdout(ctx, io, stdout) catch |err| {
         if (!ctx.adapter.isCancelled(ctx.session_id)) {
             runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "(stdout read failed)", @errorName(err));
         }
     };
 
-    const term = child.wait() catch |err| {
+    const term = child.wait(io) catch |err| {
         const cancelled = ctx.adapter.unregisterActive(ctx.session_id);
         if (cancelled) {
             runner.appendAgentLine(ctx.sp, ctx.session_id, .complete, "Turn canceled.", "canceled");
@@ -222,7 +233,7 @@ fn workerMain(ctx: *Ctx) void {
     }
 
     switch (term) {
-        .Exited => |code| {
+        .exited => |code| {
             if (code == 0) {
                 runner.appendAgentLine(ctx.sp, ctx.session_id, .complete, "Turn complete.", "task complete");
             } else {
@@ -233,6 +244,77 @@ fn workerMain(ctx: *Ctx) void {
         },
         else => runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "backend terminated abnormally", @tagName(ctx.kind)),
     }
+}
+
+fn piEnvWrappedArgv(
+    ctx: *Ctx,
+    io: std.Io,
+    argv: []const []const u8,
+    wrapped: *std.ArrayList([]const u8),
+    path_assignment: *?[]u8,
+) !?[]const []const u8 {
+    if (ctx.kind != .pi) return null;
+    const extra_node_dir = try findNodeBinDir(ctx.gpa, io) orelse return null;
+    defer ctx.gpa.free(extra_node_dir);
+
+    const current_path = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin";
+    path_assignment.* = try std.fmt.allocPrint(ctx.gpa, "PATH={s}:{s}", .{ extra_node_dir, current_path });
+
+    try wrapped.append(ctx.gpa, "/usr/bin/env");
+    try wrapped.append(ctx.gpa, path_assignment.*.?);
+    for (argv) |arg| try wrapped.append(ctx.gpa, arg);
+    return wrapped.items;
+}
+
+fn findNodeBinDir(gpa: std.mem.Allocator, io: std.Io) !?[]u8 {
+    if (try firstExistingNodeDir(gpa, io, &.{ "/opt/homebrew/bin", "/usr/local/bin" })) |dir| return dir;
+
+    const home = if (std.c.getenv("HOME")) |h| std.mem.span(h) else return null;
+
+    const fnm_versions = try std.fs.path.join(gpa, &.{ home, ".local/share/fnm/node-versions" });
+    defer gpa.free(fnm_versions);
+    if (try firstChildNodeDir(gpa, io, fnm_versions, "installation/bin/node", "installation/bin")) |dir| return dir;
+
+    const nvm_versions = try std.fs.path.join(gpa, &.{ home, ".nvm/versions/node" });
+    defer gpa.free(nvm_versions);
+    if (try firstChildNodeDir(gpa, io, nvm_versions, "bin/node", "bin")) |dir| return dir;
+
+    const local_nvm = try std.fs.path.join(gpa, &.{ home, ".local/share/nvm" });
+    defer gpa.free(local_nvm);
+    if (try firstChildNodeDir(gpa, io, local_nvm, "bin/node", "bin")) |dir| return dir;
+
+    return null;
+}
+
+fn firstExistingNodeDir(gpa: std.mem.Allocator, io: std.Io, dirs: []const []const u8) !?[]u8 {
+    for (dirs) |dir| {
+        const node = try std.fs.path.join(gpa, &.{ dir, "node" });
+        defer gpa.free(node);
+        std.Io.Dir.accessAbsolute(io, node, .{ .execute = true }) catch continue;
+        return try gpa.dupe(u8, dir);
+    }
+    return null;
+}
+
+fn firstChildNodeDir(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    node_suffix: []const u8,
+    dir_suffix: []const u8,
+) !?[]u8 {
+    var dir = std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory and entry.kind != .sym_link) continue;
+        const node = try std.fs.path.join(gpa, &.{ root, entry.name, node_suffix });
+        defer gpa.free(node);
+        std.Io.Dir.accessAbsolute(io, node, .{ .execute = true }) catch continue;
+        return try std.fs.path.join(gpa, &.{ root, entry.name, dir_suffix });
+    }
+    return null;
 }
 
 fn signalTerminate(id: std.process.Child.Id) !void {
@@ -349,21 +431,22 @@ fn hasFlagValue(args: []const []const u8, flag: []const u8, value: []const u8) b
     return false;
 }
 
-fn streamStdout(ctx: *Ctx, stdout: std.fs.File) !void {
+fn streamStdout(ctx: *Ctx, io: std.Io, stdout: std.Io.File) !void {
     var chunk: [4096]u8 = undefined;
     var pending: std.ArrayList(u8) = .empty;
     defer pending.deinit(ctx.gpa);
     const structured = structuredModeFor(ctx.kind, ctx.args);
 
     while (true) {
-        const n = stdout.read(&chunk) catch |err| switch (err) {
+        const n = stdout.readStreaming(io, &.{chunk[0..]}) catch |err| switch (err) {
             error.WouldBlock => continue,
+            error.EndOfStream => 0,
             else => return err,
         };
         if (n == 0) {
             if (pending.items.len > 0) {
                 if (structured == .none) {
-                    emitRawChunk(ctx, std.mem.trimRight(u8, pending.items, "\r"), isInlineChunk(ctx));
+                    emitRawChunk(ctx, std.mem.trimEnd(u8, pending.items, "\r"), isInlineChunk(ctx));
                 } else {
                     emitStructuredLine(ctx, structured, std.mem.trim(u8, pending.items, " \t\r\n"));
                 }
@@ -376,7 +459,7 @@ fn streamStdout(ctx: *Ctx, stdout: std.fs.File) !void {
 
         while (std.mem.indexOfScalar(u8, pending.items, '\n')) |nl| {
             if (structured == .none) {
-                const line = std.mem.trimRight(u8, pending.items[0..nl], "\r");
+                const line = std.mem.trimEnd(u8, pending.items[0..nl], "\r");
                 if (line.len > 0) emitRawChunk(ctx, line, false);
             } else {
                 const line = std.mem.trim(u8, pending.items[0..nl], " \t\r");
@@ -474,19 +557,30 @@ fn parseClaudeStreamEvent(gpa: std.mem.Allocator, root: std.json.Value) !?Stream
         return makeEvent(gpa, .reasoning, text, type_s.string);
     }
 
+    if (std.mem.eql(u8, type_s.string, "content_block_start")) {
+        if (root.object.get("content_block")) |block| {
+            if (block == .object) {
+                if (block.object.get("type")) |block_type| {
+                    if (block_type == .string and std.mem.eql(u8, block_type.string, "tool_use")) {
+                        return makeToolEvent(gpa, block, "tool_use");
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     if (std.mem.startsWith(u8, type_s.string, "tool_") or
         std.mem.eql(u8, type_s.string, "tool_use") or
         std.mem.eql(u8, type_s.string, "tool_result"))
     {
-        const text = extractText(root) orelse return null;
-        return makeEvent(gpa, .tool, text, type_s.string);
+        return makeToolEvent(gpa, root, type_s.string);
     }
 
     if (std.mem.eql(u8, type_s.string, "assistant") or
         std.mem.eql(u8, type_s.string, "message") or
         std.mem.eql(u8, type_s.string, "message_start") or
         std.mem.eql(u8, type_s.string, "message_stop") or
-        std.mem.eql(u8, type_s.string, "content_block_start") or
         std.mem.eql(u8, type_s.string, "content_block_stop") or
         std.mem.eql(u8, type_s.string, "result") or
         std.mem.eql(u8, type_s.string, "system") or
@@ -579,9 +673,117 @@ fn parseGenericStreamEvent(gpa: std.mem.Allocator, root: std.json.Value) !?Strea
         else
             .agent;
 
-    const text = extractText(root) orelse return null;
     const meta = if (std.mem.eql(u8, type_s, "message_update")) inline_stream_meta else type_s;
+    if (kind == .tool) return makeToolEvent(gpa, root, meta);
+
+    const text = extractText(root) orelse return null;
     return makeEvent(gpa, kind, text, meta);
+}
+
+fn makeToolEvent(gpa: std.mem.Allocator, root: std.json.Value, meta: []const u8) !?StreamEvent {
+    var summary: std.ArrayList(u8) = .empty;
+    errdefer summary.deinit(gpa);
+
+    try appendToolSummary(gpa, &summary, root);
+    if (summary.items.len == 0) {
+        const text = extractText(root) orelse return null;
+        return makeEvent(gpa, .tool, text, meta);
+    }
+
+    const text = try summary.toOwnedSlice(gpa);
+    errdefer gpa.free(text);
+    return .{
+        .kind = .tool,
+        .text = text,
+        .meta = try gpa.dupe(u8, meta),
+    };
+}
+
+fn appendToolSummary(gpa: std.mem.Allocator, out: *std.ArrayList(u8), root: std.json.Value) !void {
+    if (root != .object) return;
+
+    if (firstStringField(root, &.{ "tool_name", "toolName", "name", "command" })) |name| {
+        try appendCollapsedExcerpt(gpa, out, name, 80);
+    }
+
+    for ([_][]const u8{ "input", "arguments", "args", "parameters", "params" }) |field| {
+        if (root.object.get(field)) |value| {
+            if (try appendToolValueExcerpt(gpa, out, value)) return;
+        }
+    }
+
+    for ([_][]const u8{ "content", "output", "stdout", "stderr", "result", "message", "text" }) |field| {
+        if (root.object.get(field)) |value| {
+            if (try appendToolValueExcerpt(gpa, out, value)) return;
+        }
+    }
+}
+
+fn appendToolValueExcerpt(gpa: std.mem.Allocator, out: *std.ArrayList(u8), value: std.json.Value) !bool {
+    switch (value) {
+        .string => |s| return try appendToolStringExcerpt(gpa, out, s),
+        .object => {
+            if (value.object.count() == 0) return false;
+            for ([_][]const u8{ "command", "path", "file_path", "pattern", "query", "description", "text", "content", "output", "stdout", "stderr", "result" }) |field| {
+                if (value.object.get(field)) |nested| {
+                    if (try appendToolValueExcerpt(gpa, out, nested)) return true;
+                }
+            }
+            const json = try std.json.Stringify.valueAlloc(gpa, value, .{});
+            defer gpa.free(json);
+            return try appendToolStringExcerpt(gpa, out, json);
+        },
+        .array => |items| {
+            if (items.items.len == 0) return false;
+            for (items.items) |item| {
+                if (try appendToolValueExcerpt(gpa, out, item)) return true;
+            }
+            return false;
+        },
+        else => {
+            const json = try std.json.Stringify.valueAlloc(gpa, value, .{});
+            defer gpa.free(json);
+            return try appendToolStringExcerpt(gpa, out, json);
+        },
+    }
+}
+
+fn appendToolStringExcerpt(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    if (out.items.len > 0 and std.mem.eql(u8, out.items, trimmed)) return false;
+    if (out.items.len > 0) try out.appendSlice(gpa, " — ");
+    try appendCollapsedExcerpt(gpa, out, trimmed, 160);
+    return true;
+}
+
+fn appendCollapsedExcerpt(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, max_bytes: usize) !void {
+    var wrote_space = false;
+    var written: usize = 0;
+    for (text) |c| {
+        if (written >= max_bytes) break;
+        if (std.ascii.isWhitespace(c)) {
+            wrote_space = out.items.len > 0;
+            continue;
+        }
+        if (wrote_space and written < max_bytes) {
+            try out.append(gpa, ' ');
+            written += 1;
+            wrote_space = false;
+            if (written >= max_bytes) break;
+        }
+        try out.append(gpa, c);
+        written += 1;
+    }
+    if (text.len > max_bytes and out.items.len >= 1) try out.appendSlice(gpa, "…");
+}
+
+fn firstStringField(v: std.json.Value, fields: []const []const u8) ?[]const u8 {
+    if (v != .object) return null;
+    for (fields) |field| {
+        if (v.object.get(field)) |value| if (value == .string and value.string.len > 0) return value.string;
+    }
+    return null;
 }
 
 fn makeEvent(gpa: std.mem.Allocator, kind: state.LogKind, text: []const u8, meta: []const u8) !?StreamEvent {
@@ -618,7 +820,7 @@ fn extractText(v: std.json.Value) ?[]const u8 {
 }
 
 test "buildArgv adds claude streaming defaults once" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const a = gpa.allocator();
 
@@ -648,7 +850,7 @@ test "buildArgv adds claude streaming defaults once" {
 }
 
 test "buildArgv adds codex json mode once" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const a = gpa.allocator();
 
@@ -677,7 +879,7 @@ test "buildArgv adds codex json mode once" {
 }
 
 test "parseStreamJson handles claude text deltas" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const a = gpa.allocator();
 
@@ -691,8 +893,23 @@ test "parseStreamJson handles claude text deltas" {
     try std.testing.expectEqualStrings(inline_stream_meta, event.meta);
 }
 
+test "parseStreamJson summarizes claude tool use with input excerpt" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const a = gpa.allocator();
+
+    const event = (try parseStreamJson(a, .claude,
+        \\{"type":"content_block_start","content_block":{"type":"tool_use","name":"Read","input":{"path":"src/main.zig"}}}
+    )).?;
+    defer event.deinit(a);
+
+    try std.testing.expectEqual(state.LogKind.tool, event.kind);
+    try std.testing.expectEqualStrings("Read — src/main.zig", event.text);
+    try std.testing.expectEqualStrings("tool_use", event.meta);
+}
+
 test "buildArgv adds opencode and pi json modes" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const a = gpa.allocator();
 
@@ -743,7 +960,7 @@ test "buildArgv adds opencode and pi json modes" {
 }
 
 test "parseStreamJson handles codex delta notifications" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const a = gpa.allocator();
 
@@ -758,7 +975,7 @@ test "parseStreamJson handles codex delta notifications" {
 }
 
 test "parseStreamJson handles generic pi and opencode tool events" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const a = gpa.allocator();
 
@@ -769,6 +986,13 @@ test "parseStreamJson handles generic pi and opencode tool events" {
     try std.testing.expectEqual(state.LogKind.tool, pi_event.kind);
     try std.testing.expectEqualStrings("read", pi_event.text);
     try std.testing.expectEqualStrings("tool_execution_start", pi_event.meta);
+
+    const pi_with_input = (try parseStreamJson(a, .generic,
+        \\{"type":"tool_execution_start","tool_name":"bash","input":{"command":"pwd"}}
+    )).?;
+    defer pi_with_input.deinit(a);
+    try std.testing.expectEqual(state.LogKind.tool, pi_with_input.kind);
+    try std.testing.expectEqualStrings("bash — pwd", pi_with_input.text);
 
     const open_event = (try parseStreamJson(a, .generic,
         \\{"type":"message_update","content":"hello"}
