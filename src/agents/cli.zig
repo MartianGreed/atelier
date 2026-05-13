@@ -114,6 +114,7 @@ pub const Adapter = struct {
         sp: state.StateProvider,
         session_id: []const u8,
         prompt: []const u8,
+        cwd: ?[]const u8,
     ) anyerror!void {
         const self: *Adapter = @ptrCast(@alignCast(ptr));
 
@@ -127,6 +128,7 @@ pub const Adapter = struct {
             .bin = try self.gpa.dupe(u8, self.bin),
             .args = try dupeArgs(self.gpa, self.extra_args),
             .prompt = try self.gpa.dupe(u8, prompt),
+            .cwd = if (cwd) |dir| try self.gpa.dupe(u8, dir) else null,
         };
 
         const thread = std.Thread.spawn(.{}, workerMain, .{ctx}) catch |err| {
@@ -146,6 +148,7 @@ const Ctx = struct {
     bin: []u8,
     args: [][]u8,
     prompt: []u8,
+    cwd: ?[]u8,
 
     fn deinit(self: *Ctx) void {
         self.gpa.free(self.session_id);
@@ -153,6 +156,7 @@ const Ctx = struct {
         for (self.args) |a| self.gpa.free(a);
         self.gpa.free(self.args);
         self.gpa.free(self.prompt);
+        if (self.cwd) |cwd| self.gpa.free(cwd);
         self.gpa.destroy(self);
     }
 };
@@ -188,6 +192,7 @@ fn workerMain(ctx: *Ctx) void {
 
     var child = std.process.spawn(io, .{
         .argv = child_argv,
+        .cwd = if (ctx.cwd) |cwd| .{ .path = cwd } else .inherit,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
@@ -833,6 +838,7 @@ test "buildArgv adds claude streaming defaults once" {
         .bin = try a.dupe(u8, "claude"),
         .args = try a.alloc([]u8, 0),
         .prompt = try a.dupe(u8, "hello"),
+        .cwd = null,
     };
     defer {
         a.free(ctx.session_id);
@@ -863,6 +869,7 @@ test "buildArgv adds codex json mode once" {
         .bin = try a.dupe(u8, "codex"),
         .args = try a.alloc([]u8, 0),
         .prompt = try a.dupe(u8, "hello"),
+        .cwd = null,
     };
     defer {
         a.free(ctx.session_id);
@@ -922,6 +929,7 @@ test "buildArgv adds opencode and pi json modes" {
         .bin = try a.dupe(u8, "opencode"),
         .args = try a.alloc([]u8, 0),
         .prompt = try a.dupe(u8, "hello"),
+        .cwd = null,
     };
     defer {
         a.free(open_ctx.session_id);
@@ -944,6 +952,7 @@ test "buildArgv adds opencode and pi json modes" {
         .bin = try a.dupe(u8, "pi"),
         .args = try a.alloc([]u8, 0),
         .prompt = try a.dupe(u8, "hello"),
+        .cwd = null,
     };
     defer {
         a.free(pi_ctx.session_id);

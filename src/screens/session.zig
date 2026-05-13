@@ -8,6 +8,7 @@ const theme = @import("../theme.zig");
 const state = @import("../state.zig");
 const widgets = @import("../widgets.zig");
 const config = @import("../config.zig");
+const project_paths = @import("../project_paths.zig");
 const runner = @import("../agents/runner.zig");
 
 const zigimg = vaxis.zigimg;
@@ -581,7 +582,7 @@ fn promptKeyCancelsHistoryRecall(key: vaxis.Key) bool {
 }
 
 fn isPromptNewlineKey(key: vaxis.Key) bool {
-    if (!key.mods.ctrl) return false;
+    if (!key.mods.ctrl or !key.mods.shift) return false;
     if (key.mods.alt or key.mods.super or key.mods.hyper or key.mods.meta) return false;
     if (key.codepoint == 'j' or key.codepoint == 'J') return true;
     if (key.base_layout_codepoint) |base| {
@@ -1254,32 +1255,36 @@ fn buildSidebarRows(
     sessions: []const state.Session,
     current: state.Session,
 ) ![]SidebarRow {
+    _ = current;
     var rows: std.ArrayList(SidebarRow) = .empty;
     const raw_query = try sidebarSearchQuery(a, s);
     const query = std.mem.trim(u8, raw_query, " \t\r\n");
-    var wrote_active = false;
-    for (projects) |proj| {
-        if (proj.status != .active) continue;
-        const before = rows.items.len;
-        const appended = try appendProjectSidebarRows(a, &rows, s, proj, sessions, current, true, query);
-        if (appended and !wrote_active) {
-            try rows.insert(a, before, .{ .kind = .section, .section = "ACTIVE" });
-            wrote_active = true;
-        }
-    }
 
-    var wrote_archived = false;
-    for (projects) |proj| {
-        if (proj.status == .active) continue;
-        const before = rows.items.len;
-        const appended = try appendProjectSidebarRows(a, &rows, s, proj, sessions, current, false, query);
-        if (appended and !wrote_archived) {
-            try rows.insert(a, before, .{ .kind = .section, .section = "ARCHIVED" });
-            wrote_archived = true;
-        }
+    const ordered_projects = try a.dupe(state.Project, projects);
+    std.mem.sort(state.Project, ordered_projects, {}, projectSidebarLessThan);
+
+    for (ordered_projects) |proj| {
+        _ = try appendProjectSidebarRows(a, &rows, s, proj, sessions, query);
     }
 
     return rows.toOwnedSlice(a);
+}
+
+fn projectSidebarLessThan(_: void, lhs: state.Project, rhs: state.Project) bool {
+    if (!std.ascii.eqlIgnoreCase(lhs.name, rhs.name)) return asciiLessThanIgnoreCase(lhs.name, rhs.name);
+    return std.mem.lessThan(u8, lhs.id, rhs.id);
+}
+
+fn asciiLessThanIgnoreCase(lhs: []const u8, rhs: []const u8) bool {
+    const n = @min(lhs.len, rhs.len);
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const l = std.ascii.toLower(lhs[i]);
+        const r = std.ascii.toLower(rhs[i]);
+        if (l != r) return l < r;
+    }
+    if (lhs.len != rhs.len) return lhs.len < rhs.len;
+    return std.mem.lessThan(u8, lhs, rhs);
 }
 
 fn sidebarSearchQuery(a: std.mem.Allocator, s: *const State) ![]const u8 {
@@ -1293,8 +1298,6 @@ fn appendProjectSidebarRows(
     s: *const State,
     proj: state.Project,
     sessions: []const state.Session,
-    current: state.Session,
-    running_only: bool,
     query: []const u8,
 ) !bool {
     const expanded = query.len > 0 or !isProjectCollapsed(s, proj.id);
@@ -1305,16 +1308,8 @@ fn appendProjectSidebarRows(
     var appended_session = false;
     for (sessions) |sess| {
         if (!std.mem.eql(u8, sess.project_id, proj.id)) continue;
-        if (running_only and sess.status != .running) continue;
         if (!try sessionMatchesQuery(a, sess, proj, query)) continue;
         try rows.append(a, .{ .kind = .session, .session = sess });
-        appended_session = true;
-    }
-
-    // If the current session is no longer running, still keep it visible under
-    // its project so users can orient themselves after a status transition.
-    if (running_only and std.mem.eql(u8, current.project_id, proj.id) and current.status != .running and try sessionMatchesQuery(a, current, proj, query)) {
-        try rows.append(a, .{ .kind = .session, .session = current });
         appended_session = true;
     }
 
@@ -3331,7 +3326,7 @@ const TaskStep = struct {
     source: StepSource,
 };
 
-const GitFileStatus = enum { staged, modified, untracked, deleted };
+const GitFileStatus = enum { updated, created, deleted };
 
 const TouchedFile = struct {
     path: []const u8,
@@ -3461,21 +3456,11 @@ fn drawInspector(insp: vaxis.Window, p: theme.Palette, data: InspectorData) void
     for (data.touched_files[0..@min(data.touched_files.len, 8)]) |file| {
         if (y >= insp.height -| 1) break;
         const row = [_]vaxis.Segment{
-            .{ .text = "▌ ", .style = .{ .fg = gitStatusColor(p, file.status), .bg = p.surface } },
+            .{ .text = gitStatusMark(file.status), .style = .{ .fg = gitStatusColor(p, file.status), .bg = p.surface, .bold = true } },
+            .{ .text = " ", .style = .{ .bg = p.surface } },
         };
         widgets.printLeft(insp, y, 3, &row);
-        var delta_buf: [32]u8 = undefined;
-        const delta = touchedDeltaText(&delta_buf, file);
-        const delta_w: u16 = @intCast(delta.len);
-        const delta_x: u16 = if (insp.width > delta_w + 4) insp.width - delta_w - 3 else insp.width;
-        const path_w: u16 = if (delta_x > 6) delta_x - 6 else 0;
-        printClipped(insp, y, 5, path_w, file.path, .{ .fg = p.text, .bg = p.surface, .bold = true });
-        if (delta_x < insp.width) {
-            const delta_seg = [_]vaxis.Segment{
-                .{ .text = delta, .style = .{ .fg = gitDeltaColor(p, file), .bg = p.surface } },
-            };
-            widgets.printLeft(insp, y, delta_x, &delta_seg);
-        }
+        printClipped(insp, y, 5, insp.width -| 8, file.path, .{ .fg = p.text, .bg = p.surface, .bold = true });
         y += 1;
     }
 }
@@ -3506,24 +3491,31 @@ fn stepColor(p: theme.Palette, status: StepStatus) theme.Color {
     };
 }
 
+fn gitStatusMark(status: GitFileStatus) []const u8 {
+    return switch (status) {
+        .updated => "U",
+        .created => "A",
+        .deleted => "D",
+    };
+}
+
 fn gitStatusColor(p: theme.Palette, status: GitFileStatus) theme.Color {
     return switch (status) {
-        .staged => p.live,
-        .modified => p.label,
-        .untracked => p.new_badge,
-        .deleted => p.warn,
+        .updated => p.warn,
+        .created => p.diff_add,
+        .deleted => p.err,
     };
 }
 
 fn gitDeltaColor(p: theme.Palette, file: TouchedFile) theme.Color {
-    if (file.status == .deleted) return p.warn;
-    if (file.status == .untracked) return p.new_badge;
+    if (file.status == .deleted) return p.err;
+    if (file.status == .created) return p.diff_add;
     if ((file.deletions orelse 0) > 0) return p.warn;
     return p.diff_add;
 }
 
 fn touchedDeltaText(buf: []u8, file: TouchedFile) []const u8 {
-    if (file.status == .untracked) return "new";
+    if (file.status == .created) return "new";
     if (file.status == .deleted) return "deleted";
     if (file.is_binary) return "binary";
     if (file.additions == null and file.deletions == null) return @tagName(file.status);
@@ -3868,12 +3860,14 @@ fn loadGitCache(a: std.mem.Allocator, session: state.Session, now: i64) !GitCach
 }
 
 fn resolveGitRoot(a: std.mem.Allocator, session: state.Session) ![]u8 {
-    const dir = try projectWorkingDir(a, session.project_id);
-    defer a.free(dir);
-    const argv = [_][]const u8{ "git", "-C", dir, "rev-parse", "--show-toplevel" };
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
-    const result = try std.process.run(a, threaded.io(), .{
+    const io = threaded.io();
+
+    const dir = try project_paths.resolveProjectWorkingDir(a, io, session.project_id);
+    defer a.free(dir);
+    const argv = [_][]const u8{ "git", "-C", dir, "rev-parse", "--show-toplevel" };
+    const result = try std.process.run(a, io, .{
         .argv = &argv,
         .stdout_limit = .limited(16 * 1024),
         .stderr_limit = .limited(16 * 1024),
@@ -3888,28 +3882,6 @@ fn resolveGitRoot(a: std.mem.Allocator, session: state.Session) ![]u8 {
     const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
     if (trimmed.len == 0) return error.NotGitRepository;
     return try a.dupe(u8, trimmed);
-}
-
-fn projectWorkingDir(a: std.mem.Allocator, project_id: []const u8) ![]u8 {
-    const trimmed = std.mem.trim(u8, project_id, " \t\r\n");
-    if (looksLikePath(trimmed)) return expandHomePath(a, trimmed);
-    return fsRealPathAlloc(a, ".") catch try a.dupe(u8, ".");
-}
-
-fn looksLikePath(s: []const u8) bool {
-    return s.len > 0 and (s[0] == '/' or s[0] == '~' or s[0] == '.' or std.mem.indexOfScalar(u8, s, std.fs.path.sep) != null);
-}
-
-fn expandHomePath(a: std.mem.Allocator, path: []const u8) ![]u8 {
-    if (std.mem.eql(u8, path, "~")) {
-        const home = if (std.c.getenv("HOME")) |h| std.mem.span(h) else return try a.dupe(u8, path);
-        return try a.dupe(u8, home);
-    }
-    if (std.mem.startsWith(u8, path, "~/")) {
-        const home = if (std.c.getenv("HOME")) |h| std.mem.span(h) else return try a.dupe(u8, path);
-        return try std.fs.path.join(a, &.{ home, path[2..] });
-    }
-    return try a.dupe(u8, path);
 }
 
 const StatusEntry = struct { path: []const u8, status: GitFileStatus };
@@ -3990,10 +3962,10 @@ fn parsePorcelainStatus(a: std.mem.Allocator, output: []const u8) ![]StatusEntry
 }
 
 fn gitStatusFromXY(x: u8, y: u8) GitFileStatus {
-    if (x == '?' and y == '?') return .untracked;
+    if (x == '?' and y == '?') return .created;
     if (x == 'D' or y == 'D') return .deleted;
-    if (x != ' ' and x != '?') return .staged;
-    return .modified;
+    if (x == 'A' or y == 'A' or x == 'C' or y == 'C') return .created;
+    return .updated;
 }
 
 fn freeStatusEntries(a: std.mem.Allocator, entries: []StatusEntry) void {
@@ -4061,9 +4033,8 @@ fn touchedLessThan(_: void, lhs: TouchedFile, rhs: TouchedFile) bool {
 
 fn gitStatusRank(status: GitFileStatus) u8 {
     return switch (status) {
-        .staged => 0,
-        .modified => 0,
-        .untracked => 1,
+        .updated => 0,
+        .created => 1,
         .deleted => 2,
     };
 }
@@ -5284,14 +5255,14 @@ test "prompt focus uses ctrl-u and ctrl-d for timeline scrolling" {
     try std.testing.expectEqualStrings("ud", got);
 }
 
-test "insert mode ctrl-j inserts prompt newline" {
+test "insert mode ctrl-shift-j inserts prompt newline" {
     var cfg = try testConfig();
     defer cfg.deinit();
     var s = State.init(std.testing.allocator);
     defer s.deinit();
 
     try typeAscii(&s, &cfg, "first");
-    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'j', .mods = .{ .ctrl = true } }, &cfg));
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'j', .mods = .{ .ctrl = true, .shift = true } }, &cfg));
     try typeAscii(&s, &cfg, "second");
 
     const got = try takePrompt(&s);
@@ -5744,7 +5715,7 @@ test "prompt layout metrics grow input rows when multiline prompt needs them" {
     try std.testing.expectEqual(@as(u16, 0), metrics.input_row);
 }
 
-test "session sidebar rows include project groups and running sessions" {
+test "session sidebar rows order projects alphabetically and include all sessions" {
     var s = State.init(std.testing.allocator);
     defer s.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -5763,16 +5734,18 @@ test "session sidebar rows include project groups and running sessions" {
     };
     const rows = try buildSidebarRows(a, &s, &projects, &sessions, sessions[0]);
 
-    try std.testing.expectEqual(.section, rows[0].kind);
-    try std.testing.expectEqualStrings("ACTIVE", rows[0].section);
-    try std.testing.expectEqual(.project, rows[1].kind);
-    try std.testing.expectEqualStrings("sqlv", rows[1].project.?.id);
-    try std.testing.expectEqual(.session, rows[2].kind);
-    try std.testing.expectEqualStrings("s1", rows[2].session.?.id);
+    try std.testing.expectEqual(.project, rows[0].kind);
+    try std.testing.expectEqualStrings("dojo", rows[0].project.?.id);
+    try std.testing.expectEqual(.session, rows[1].kind);
+    try std.testing.expectEqualStrings("s3", rows[1].session.?.id);
+    try std.testing.expectEqual(.project, rows[2].kind);
+    try std.testing.expectEqualStrings("pencil", rows[2].project.?.id);
     try std.testing.expectEqual(.project, rows[3].kind);
-    try std.testing.expectEqualStrings("dojo", rows[3].project.?.id);
+    try std.testing.expectEqualStrings("sqlv", rows[3].project.?.id);
     try std.testing.expectEqual(.session, rows[4].kind);
-    try std.testing.expectEqualStrings("s3", rows[4].session.?.id);
+    try std.testing.expectEqualStrings("s1", rows[4].session.?.id);
+    try std.testing.expectEqual(.session, rows[5].kind);
+    try std.testing.expectEqualStrings("s2", rows[5].session.?.id);
 }
 
 test "session sidebar activation opens selected session rows only" {
@@ -5922,9 +5895,9 @@ test "inspector git parsers merge porcelain and numstat fixtures" {
     const statuses = try parsePorcelainStatus(a, porcelain);
     defer freeStatusEntries(a, statuses);
     try std.testing.expectEqual(@as(usize, 4), statuses.len);
-    try std.testing.expectEqual(GitFileStatus.modified, statuses[0].status);
-    try std.testing.expectEqual(GitFileStatus.staged, statuses[1].status);
-    try std.testing.expectEqual(GitFileStatus.untracked, statuses[2].status);
+    try std.testing.expectEqual(GitFileStatus.updated, statuses[0].status);
+    try std.testing.expectEqual(GitFileStatus.created, statuses[1].status);
+    try std.testing.expectEqual(GitFileStatus.created, statuses[2].status);
     try std.testing.expectEqual(GitFileStatus.deleted, statuses[3].status);
 
     const stats = try parseCombinedNumstat(a, "10\t2\tsrc/screens/session.zig\n-\t-\timage.png\n", "4\t1\tsrc/screens/session.zig\n3\t0\tsrc/agents/cli.zig\n");

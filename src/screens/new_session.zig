@@ -433,7 +433,7 @@ fn drawProjectInput(body: vaxis.Window, x: u16, w: u16, y: u16, p: theme.Palette
         const second = s.project.buf.secondHalf();
         if (first.len == 0 and second.len == 0) {
             const ph = [_]vaxis.Segment{
-                .{ .text = "Choose or create a project…", .style = .{ .fg = p.label, .bg = p.surface } },
+                .{ .text = "Project path or name…", .style = .{ .fg = p.label, .bg = p.surface } },
             };
             widgets.printLeft(input_win, 0, 0, &ph);
         } else {

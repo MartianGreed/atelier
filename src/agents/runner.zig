@@ -54,14 +54,15 @@ pub const Backend = struct {
 
     pub const VTable = struct {
         /// Run a single turn with the backend-ready prompt payload and drive
-        /// the agent. Callers own user-log rendering and append that entry
-        /// before dispatching here.
-        runTurn: *const fn (*anyopaque, sp: state.StateProvider, session_id: []const u8, prompt: []const u8) anyerror!void,
+        /// the agent. `cwd`, when present, is the resolved session project
+        /// directory to use for backend execution. Callers own user-log
+        /// rendering and append that entry before dispatching here.
+        runTurn: *const fn (*anyopaque, sp: state.StateProvider, session_id: []const u8, prompt: []const u8, cwd: ?[]const u8) anyerror!void,
         name: *const fn (*anyopaque) []const u8,
     };
 
-    pub fn runTurn(self: Backend, sp: state.StateProvider, session_id: []const u8, prompt: []const u8) !void {
-        return self.vt.runTurn(self.ptr, sp, session_id, prompt);
+    pub fn runTurn(self: Backend, sp: state.StateProvider, session_id: []const u8, prompt: []const u8, cwd: ?[]const u8) !void {
+        return self.vt.runTurn(self.ptr, sp, session_id, prompt, cwd);
     }
 
     pub fn name(self: Backend) []const u8 {

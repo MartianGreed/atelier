@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const vaxis = @import("vaxis");
 const theme = @import("theme.zig");
 const config = @import("config.zig");
@@ -10,9 +11,10 @@ const mock = @import("agents/mock.zig");
 const cli_adapter = @import("agents/cli.zig");
 const registry_mod = @import("agents/registry.zig");
 const runner = @import("agents/runner.zig");
+const project_paths = @import("project_paths.zig");
 
 pub const std_options: std.Options = .{
-    .log_level = .warn,
+    .log_level = if (builtin.is_test) .err else .warn,
 };
 
 test {
@@ -262,7 +264,8 @@ fn runTui(io: std.Io, allocator: std.mem.Allocator, env_map: *std.process.Enviro
     defer loop.stop();
 
     try vx.enterAltScreen(tty.writer());
-    try vx.queryTerminal(tty.writer(), .fromSeconds(1));
+    try vx.queryTerminal(tty.writer(), .fromSeconds(2));
+    const kitty_keyboard_missing = !vx.caps.kitty_keyboard;
     try vx.setBracketedPaste(tty.writer(), true);
 
     const p = theme.default;
@@ -284,9 +287,9 @@ fn runTui(io: std.Io, allocator: std.mem.Allocator, env_map: *std.process.Enviro
     var toast_text: []const u8 = "";
     var toast_until_ms: i64 = 0;
     const toast_ms: i64 = 2000;
-    var key_debug_buf: [256]u8 = undefined;
-    const debug_keys_enabled = std.c.getenv("ATELIER_DEBUG_KEYS") != null;
-
+    if (kitty_keyboard_missing) {
+        setToast(&toast_text, &toast_until_ms, toast_ms * 2, "warning: kitty keyboard not negotiated");
+    }
     var mock_adapter = mock.Adapter.init(allocator);
     var claude_a = cli_adapter.Adapter.init(allocator, .claude, cfg.agents.claude.bin, cfg.agents.claude.args);
     var codex_a = cli_adapter.Adapter.init(allocator, .codex, cfg.agents.codex.bin, cfg.agents.codex.args);
@@ -326,19 +329,6 @@ fn runTui(io: std.Io, allocator: std.mem.Allocator, env_map: *std.process.Enviro
 
                 // Expire any pending toast on the next keypress.
                 if (toast_text.len > 0) toast_text = "";
-
-                if (debug_keys_enabled) {
-                    const mods_byte: u8 = @bitCast(key.mods);
-                    const text_slice = key.text orelse "";
-                    const shifted_cp: u32 = if (key.shifted_codepoint) |c| c else 0;
-                    const base_cp: u32 = if (key.base_layout_codepoint) |c| c else 0;
-                    const msg = std.fmt.bufPrint(
-                        &key_debug_buf,
-                        "key cp=0x{X:0>2} mods=0x{X:0>2} text='{s}' shifted=0x{X} base=0x{X}",
-                        .{ key.codepoint, mods_byte, text_slice, shifted_cp, base_cp },
-                    ) catch "key debug format failed";
-                    setToast(&toast_text, &toast_until_ms, toast_ms * 3, msg);
-                }
 
                 // Help overlay swallows the next keypress and closes.
                 if (show_help) {
@@ -1143,10 +1133,28 @@ fn dispatchTurnMain(ctx: *DispatchTurn) void {
     runner.appendUserTurn(ctx.sp, ctx.session_id, ctx.display_prompt, ctx.attachments) catch |err| {
         std.log.warn("user log append failed: {s}", .{@errorName(err)});
     };
-    ctx.backend.runTurn(ctx.sp, ctx.session_id, ctx.backend_prompt) catch |err| {
+
+    const cwd = resolveSessionWorkingDir(ctx.gpa, ctx.sp, ctx.session_id) catch |err| {
+        std.log.warn("session cwd resolution failed: {s}", .{@errorName(err)});
+        runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "(failed to resolve project directory)", @errorName(err));
+        return;
+    };
+    defer ctx.gpa.free(cwd);
+
+    ctx.backend.runTurn(ctx.sp, ctx.session_id, ctx.backend_prompt, cwd) catch |err| {
         std.log.warn("agent run failed: {s}", .{@errorName(err)});
         runner.appendAgentLine(ctx.sp, ctx.session_id, .agent, "(failed to start backend)", @errorName(err));
     };
+}
+
+fn resolveSessionWorkingDir(gpa: std.mem.Allocator, sp: state.StateProvider, session_id: []const u8) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const session = (try sp.getSession(arena.allocator(), session_id)) orelse return error.SessionNotFound;
+
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    return try project_paths.resolveProjectWorkingDir(gpa, threaded.io(), session.project_id);
 }
 
 fn currentSessionBusy(
@@ -1354,6 +1362,72 @@ test "prepareNewSessionLaunch defers initial task dispatch" {
     defer read_arena.deinit();
     const session = (try sp.getSession(read_arena.allocator(), "s-new-1")) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 0), session.log.len);
+}
+
+test "resolveSessionWorkingDir uses session project path" {
+    const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-session-cwd" });
+    defer std.testing.allocator.free(tmp_base);
+    fsDeleteTree(tmp_base);
+
+    var jp = try state.JsonProvider.init(std.testing.allocator, tmp_base);
+    defer jp.deinit();
+    const sp = jp.provider();
+
+    try sp.createSession(.{
+        .id = "s-cwd-1",
+        .project_id = tmp_base,
+        .title = "cwd test",
+        .model = "opus-4.6",
+        .backend = "mock",
+        .branch = "main",
+        .status = .running,
+        .status_text = "",
+        .progress = 0,
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+        .tokens = 0,
+        .log = &.{},
+    });
+
+    const cwd = try resolveSessionWorkingDir(std.testing.allocator, sp, "s-cwd-1");
+    defer std.testing.allocator.free(cwd);
+    const expected_z = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, tmp_base, std.testing.allocator);
+    defer std.testing.allocator.free(expected_z);
+    try std.testing.expectEqualStrings(expected_z, cwd);
+}
+
+test "resolveSessionWorkingDir rejects missing path-like session project" {
+    const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-session-cwd-missing" });
+    defer std.testing.allocator.free(tmp_base);
+    fsDeleteTree(tmp_base);
+
+    var jp = try state.JsonProvider.init(std.testing.allocator, tmp_base);
+    defer jp.deinit();
+    const sp = jp.provider();
+
+    try sp.createSession(.{
+        .id = "s-cwd-missing",
+        .project_id = "./.atelier-definitely-missing-session-cwd",
+        .title = "cwd missing test",
+        .model = "opus-4.6",
+        .backend = "mock",
+        .branch = "main",
+        .status = .running,
+        .status_text = "",
+        .progress = 0,
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+        .tokens = 0,
+        .log = &.{},
+    });
+
+    if (resolveSessionWorkingDir(std.testing.allocator, sp, "s-cwd-missing")) |cwd| {
+        defer std.testing.allocator.free(cwd);
+        return error.ExpectedMissingDirectoryError;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
 }
 
 test "startPendingTurn sends initial task through backend once" {

@@ -1,5 +1,6 @@
 # Zig
 .zig-cache/
+zig-cache/
 zig-out/
 zig-pkg/
 
@@ -15,3 +16,4 @@ Thumbs.db
 
 # Claud
 .claude-modified-files
+

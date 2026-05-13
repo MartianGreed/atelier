@@ -46,7 +46,9 @@ pub const Adapter = struct {
         sp: state.StateProvider,
         session_id: []const u8,
         prompt: []const u8,
+        cwd: ?[]const u8,
     ) anyerror!void {
+        _ = cwd;
         try runScripted(sp, session_id, prompt, milliTimestamp());
     }
 };

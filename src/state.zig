@@ -177,11 +177,7 @@ pub const JsonProvider = struct {
             try out.append(a, session);
         }
 
-        std.mem.sort(Session, out.items, {}, struct {
-            fn lt(_: void, x: Session, y: Session) bool {
-                return x.updated_at_ms > y.updated_at_ms;
-            }
-        }.lt);
+        std.mem.sort(Session, out.items, {}, sessionListLessThan);
 
         return try out.toOwnedSlice(a);
     }
@@ -254,6 +250,19 @@ pub const JsonProvider = struct {
         try writeJson(s.gpa, a, path, session);
     }
 };
+
+// ─── Ordering helpers ─────────────────────────────────────────────────────
+
+fn sessionListLessThan(_: void, x: Session, y: Session) bool {
+    // Keep agent/session lists stable while work is happening. `updated_at_ms`
+    // changes on every appended log line, so sorting by it makes an agent jump
+    // to the top as soon as the user sends a request. Creation time is stable;
+    // project/id tie-breakers make the result deterministic across filesystem
+    // iteration orders.
+    if (x.started_at_ms != y.started_at_ms) return x.started_at_ms > y.started_at_ms;
+    if (!std.mem.eql(u8, x.project_id, y.project_id)) return std.mem.lessThan(u8, x.project_id, y.project_id);
+    return std.mem.lessThan(u8, x.id, y.id);
+}
 
 // ─── I/O helpers ──────────────────────────────────────────────────────────
 
@@ -745,6 +754,57 @@ test "json round-trip projects + sessions" {
     const sessions = try sp.listSessions(a, "~/workspace/atelier");
     try std.testing.expect(sessions.len == 2);
     try std.testing.expect(std.mem.eql(u8, sessions[0].project_id, "~/workspace/atelier"));
+}
+
+test "listSessions ignores updated_at when ordering" {
+    const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-session-order" });
+    defer std.testing.allocator.free(tmp_base);
+    fsDeleteTree(tmp_base);
+
+    var jp = try JsonProvider.init(std.testing.allocator, tmp_base);
+    defer jp.deinit();
+    const sp = jp.provider();
+
+    try sp.createSession(.{
+        .id = "older",
+        .project_id = "x",
+        .title = "older",
+        .model = "opus-4.6",
+        .backend = "mock",
+        .branch = "main",
+        .status = .running,
+        .status_text = "",
+        .progress = 0,
+        .started_at_ms = 10,
+        .updated_at_ms = 10,
+        .tokens = 0,
+        .log = &.{},
+    });
+    try sp.createSession(.{
+        .id = "newer",
+        .project_id = "x",
+        .title = "newer",
+        .model = "opus-4.6",
+        .backend = "mock",
+        .branch = "main",
+        .status = .running,
+        .status_text = "",
+        .progress = 0,
+        .started_at_ms = 20,
+        .updated_at_ms = 20,
+        .tokens = 0,
+        .log = &.{},
+    });
+
+    // Updating the older session must not make it jump above the newer one.
+    try sp.appendLog("older", .{ .timestamp_ms = 30, .kind = .user, .content = "continue", .meta = "" });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const sessions = try sp.listSessions(arena.allocator(), "x");
+    try std.testing.expectEqual(@as(usize, 2), sessions.len);
+    try std.testing.expectEqualStrings("newer", sessions[0].id);
+    try std.testing.expectEqualStrings("older", sessions[1].id);
 }
 
 test "append log coalesces inline stream chunks" {
