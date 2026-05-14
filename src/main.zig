@@ -79,7 +79,8 @@ fn printHelp() void {
         \\  Ctrl+N         new session        Ctrl+K     command palette (todo)
         \\  Enter          open first session Esc        back to dashboard
         \\  i              toggle inspector   Shift+Tab  build/plan mode
-        \\  /plan <task>   app-level plan     Ctrl+Enter send prompt / launch
+        \\  /plan <task>   app-level plan     /clear     clear current session
+        \\  Ctrl+Enter     send prompt / launch
         \\  j / k          scroll timeline    Tab        next form field
         \\  q | Ctrl+C     quit
         \\  All keys are rebindable in ~/.atelier/config.yaml.
@@ -570,6 +571,43 @@ fn runTui(io: std.Io, allocator: std.mem.Allocator, env_map: *std.process.Enviro
                                     }
                                 }
                             },
+                            .clear_session_requested => {
+                                if (current_session_id) |current_id| {
+                                    var arena = std.heap.ArenaAllocator.init(allocator);
+                                    defer arena.deinit();
+                                    const a = arena.allocator();
+                                    const maybe = sp.getSession(a, current_id) catch null;
+                                    if (maybe) |sess| {
+                                        const projects = sp.listProjects(a) catch &.{};
+                                        const sessions = sp.listSessions(a, null) catch &.{};
+                                        if (session_screen.selectedSidebarSessionId(a, &ss, projects, sessions, sess) catch null) |selected_id| {
+                                            const selected = sp.getSession(a, selected_id) catch null;
+                                            if (selected) |selected_s| {
+                                                const busy_pending = if (pending_turn) |turn| std.mem.eql(u8, turn.session_id, selected_id) else false;
+                                                if (busy_pending or session_screen.sessionBusy(selected_s.log)) {
+                                                    ss.clearPendingClear();
+                                                    setToast(&toast_text, &toast_until_ms, toast_ms, "Cannot clear while a request is running");
+                                                    continue;
+                                                }
+                                            }
+                                            if (try session_screen.requestClear(&ss, selected_id)) {
+                                                clearSessionLog(allocator, sp, selected_id) catch |e| {
+                                                    std.log.warn("session clear failed: {s}", .{@errorName(e)});
+                                                    continue;
+                                                };
+                                                setToast(&toast_text, &toast_until_ms, toast_ms, "Session cleared");
+                                                if (std.mem.eql(u8, selected_id, current_id)) {
+                                                    ss.resetForSessionSwitch();
+                                                } else {
+                                                    ss.clearPendingClear();
+                                                }
+                                            } else {
+                                                setToast(&toast_text, &toast_until_ms, toast_ms, "Press c again or Enter to clear selected session");
+                                            }
+                                        }
+                                    }
+                                }
+                            },
                             .submit => {
                                 if (current_session_id) |id| {
                                     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -580,6 +618,20 @@ fn runTui(io: std.Io, allocator: std.mem.Allocator, env_map: *std.process.Enviro
                                     const projects = sp.listProjects(a) catch &.{};
                                     var submission = session_screen.takeSubmission(allocator, &ss, sp, sess, projects) catch continue;
                                     defer submission.deinit(allocator);
+                                    switch (handleClearCommandSubmission(allocator, sp, &ss, id, submission.display_prompt, pending_turn) catch |e| {
+                                        std.log.warn("session clear failed: {s}", .{@errorName(e)});
+                                        continue;
+                                    }) {
+                                        .not_clear => {},
+                                        .busy => {
+                                            setToast(&toast_text, &toast_until_ms, toast_ms, "Cannot clear while a request is running");
+                                            continue;
+                                        },
+                                        .cleared => {
+                                            setToast(&toast_text, &toast_until_ms, toast_ms, "Session cleared");
+                                            continue;
+                                        },
+                                    }
                                     if (std.mem.trim(u8, submission.display_prompt, " \t\r\n").len > 0 or submission.attachments.len > 0) {
                                         const backend = pickBackendForName(
                                             sess.backend,
@@ -845,6 +897,36 @@ fn nextSessionAfterDelete(sessions: []const state.Session, deleted: ?state.Sessi
         if (!std.mem.eql(u8, s.id, deleted_id)) return s.id;
     }
     return null;
+}
+
+fn clearSessionLog(gpa: std.mem.Allocator, sp: state.StateProvider, session_id: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = (try sp.getSession(a, session_id)) orelse return error.SessionNotFound;
+    session.log = &.{};
+    session.tokens = 0;
+    session.status_text = "";
+    session.progress = 0;
+    session.updated_at_ms = milliTimestamp();
+    try sp.createSession(session);
+}
+
+const ClearCommandResult = enum { not_clear, busy, cleared };
+
+fn handleClearCommandSubmission(
+    gpa: std.mem.Allocator,
+    sp: state.StateProvider,
+    ss: *session_screen.State,
+    session_id: []const u8,
+    display_prompt: []const u8,
+    pending_turn: ?PendingTurn,
+) !ClearCommandResult {
+    if (!runner.clearCommand(display_prompt)) return .not_clear;
+    if (currentSessionBusy(gpa, sp, session_id, pending_turn)) return .busy;
+    try clearSessionLog(gpa, sp, session_id);
+    ss.resetForSessionSwitch();
+    return .cleared;
 }
 
 fn drawToast(root: vaxis.Window, p: theme.Palette, text: []const u8) void {
@@ -1212,6 +1294,10 @@ fn startPendingTurn(
     turn: PendingTurn,
 ) !void {
     const backend = pickBackendForName(turn.backend_name, mock_a, claude_a, codex_a, opencode_a, pi_a);
+    if (runner.clearCommand(turn.prompt)) {
+        if (!currentSessionBusy(gpa, sp, turn.session_id, null)) try clearSessionLog(gpa, sp, turn.session_id);
+        return;
+    }
     const plan_body = runner.planCommandBody(turn.prompt);
     const display_prompt = plan_body orelse turn.prompt;
     if (std.mem.trim(u8, display_prompt, " \t\r\n").len == 0) return;
@@ -1302,6 +1388,7 @@ test "session insert mode keeps prompt keys ahead of global shortcuts" {
     try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'j', .text = "j" }));
     try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'a', .text = "a" }));
     try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'd', .text = "d" }));
+    try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'c', .text = "c" }));
     try std.testing.expect(screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = vaxis.Key.enter }));
     try std.testing.expect(!screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'q', .text = "q" }));
     try std.testing.expect(!screenOwnsKeyBeforeGlobal(.session, &ns, &ss, .{ .codepoint = 'c', .mods = .{ .ctrl = true } }));
@@ -1500,6 +1587,87 @@ test "startPendingTurn sends initial task through backend once" {
         if (entry.kind == .user and std.mem.eql(u8, entry.content, "explain the project layout")) user_count += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), user_count);
+}
+
+test "clearSessionLog empties persisted session history" {
+    const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-clear-session" });
+    defer std.testing.allocator.free(tmp_base);
+    fsDeleteTree(tmp_base);
+
+    var jp = try state.JsonProvider.init(std.testing.allocator, tmp_base);
+    defer jp.deinit();
+    const sp = jp.provider();
+
+    try sp.createSession(.{
+        .id = "s-clear",
+        .project_id = "dojo",
+        .title = "clear me",
+        .model = "opus-4.6",
+        .backend = "mock",
+        .branch = "main",
+        .status = .running,
+        .status_text = "has history",
+        .progress = 0.7,
+        .started_at_ms = 1,
+        .updated_at_ms = 2,
+        .tokens = 123,
+        .log = &.{.{ .timestamp_ms = 2, .kind = .user, .content = "hello", .meta = "" }},
+    });
+
+    try clearSessionLog(std.testing.allocator, sp, "s-clear");
+
+    var read_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer read_arena.deinit();
+    const loaded = (try sp.getSession(read_arena.allocator(), "s-clear")) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), loaded.log.len);
+    try std.testing.expectEqual(@as(u64, 0), loaded.tokens);
+    try std.testing.expectEqualStrings("", loaded.status_text);
+    try std.testing.expectEqual(@as(f32, 0), loaded.progress);
+    try std.testing.expect(loaded.updated_at_ms >= 2);
+}
+
+test "slash clear submission clears current session without backend dispatch" {
+    const tmp_base = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "atelier-test-slash-clear-session" });
+    defer std.testing.allocator.free(tmp_base);
+    fsDeleteTree(tmp_base);
+
+    var jp = try state.JsonProvider.init(std.testing.allocator, tmp_base);
+    defer jp.deinit();
+    const sp = jp.provider();
+
+    const session: state.Session = .{
+        .id = "s-clear-command",
+        .project_id = "dojo",
+        .title = "clear command",
+        .model = "opus-4.6",
+        .backend = "mock",
+        .branch = "main",
+        .status = .running,
+        .status_text = "has history",
+        .progress = 0.7,
+        .started_at_ms = 1,
+        .updated_at_ms = 2,
+        .tokens = 123,
+        .log = &.{
+            .{ .timestamp_ms = 1, .kind = .user, .content = "hello", .meta = "" },
+            .{ .timestamp_ms = 2, .kind = .complete, .content = "Turn complete.", .meta = "task complete" },
+        },
+    };
+    try sp.createSession(session);
+
+    var ss = session_screen.State.init(std.testing.allocator);
+    defer ss.deinit();
+    try ss.prompt.insertSliceAtCursor("  /clear\n");
+    var submission = try session_screen.takeSubmission(std.testing.allocator, &ss, sp, session, &.{});
+    defer submission.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(ClearCommandResult.cleared, try handleClearCommandSubmission(std.testing.allocator, sp, &ss, session.id, submission.display_prompt, null));
+
+    var read_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer read_arena.deinit();
+    const loaded = (try sp.getSession(read_arena.allocator(), session.id)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), loaded.log.len);
+    try std.testing.expectEqual(@as(u64, 0), loaded.tokens);
 }
 
 test "prepareNewSessionLaunch with blank initial task only creates session" {

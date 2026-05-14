@@ -68,6 +68,7 @@ keymap:
     search_sessions: "/"
     create_sub_session: "a"
     delete_session: "d"
+    clear_session: "c"
     next_session: ["j", "down"]
     prev_session: ["k", "up"]
     toggle_inspector: "I"

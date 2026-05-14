@@ -8,6 +8,7 @@ const std = @import("std");
 const state = @import("../state.zig");
 
 pub const plan_command = "/plan";
+pub const clear_command = "/clear";
 
 const planning_prompt_header =
     \\Atelier planning request (universal for every agent backend).
@@ -33,6 +34,14 @@ pub fn planCommandBody(raw: []const u8) ?[]const u8 {
     if (trimmed_left.len > plan_command.len and !std.ascii.isWhitespace(trimmed_left[plan_command.len])) return null;
     if (trimmed_left.len == plan_command.len) return "";
     return std.mem.trim(u8, trimmed_left[plan_command.len..], " \t\r\n");
+}
+
+/// Returns true when `raw` is exactly Atelier's app-level `/clear` command.
+/// The command is handled by the UI/session layer and is never forwarded to a
+/// backend CLI.
+pub fn clearCommand(raw: []const u8) bool {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    return std.mem.eql(u8, trimmed, clear_command);
 }
 
 pub fn appendPlanningInstructions(a: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
@@ -112,6 +121,14 @@ test "plan command detection strips only app-level slash command" {
     try std.testing.expectEqualStrings("", planCommandBody("/plan").?);
     try std.testing.expect(planCommandBody("/planning refactor auth") == null);
     try std.testing.expect(planCommandBody("please /plan this") == null);
+}
+
+test "clear command detection accepts only exact app-level command" {
+    try std.testing.expect(clearCommand("/clear"));
+    try std.testing.expect(clearCommand("  /clear\n"));
+    try std.testing.expect(!clearCommand("/clear history"));
+    try std.testing.expect(!clearCommand("/clearer"));
+    try std.testing.expect(!clearCommand("please /clear"));
 }
 
 test "compose planning prompt uses universal atelier instructions" {

@@ -136,6 +136,7 @@ pub const State = struct {
     sidebar_search_active: bool,
     sidebar_query: vaxis.widgets.TextInput,
     pending_delete_session_id: ?[]u8,
+    pending_clear_session_id: ?[]u8,
     inspector_open: bool,
     inspector_git_cache: ?GitCache,
     prompt: vaxis.widgets.TextInput,
@@ -156,6 +157,7 @@ pub const State = struct {
             .sidebar_search_active = false,
             .sidebar_query = .init(allocator),
             .pending_delete_session_id = null,
+            .pending_clear_session_id = null,
             .inspector_open = true,
             .inspector_git_cache = null,
             .prompt = .init(allocator),
@@ -169,6 +171,7 @@ pub const State = struct {
     pub fn deinit(self: *State) void {
         self.clearCollapsedProjects();
         self.clearPendingDelete();
+        self.clearPendingClear();
         self.clearPromptOverlay();
         self.clearAttachments();
         self.clearInspectorGitCache();
@@ -190,6 +193,7 @@ pub const State = struct {
         self.sidebar_search_active = false;
         self.sidebar_query.clearAndFree();
         self.clearPendingDelete();
+        self.clearPendingClear();
         self.clearPromptOverlay();
         self.clearAttachments();
         self.clearInspectorGitCache();
@@ -205,6 +209,7 @@ pub const State = struct {
         self.sidebar_search_active = false;
         self.sidebar_query.clearAndFree();
         self.clearPendingDelete();
+        self.clearPendingClear();
         self.clearPromptOverlay();
         self.clearAttachments();
         self.clearInspectorGitCache();
@@ -218,6 +223,11 @@ pub const State = struct {
     pub fn clearPendingDelete(self: *State) void {
         if (self.pending_delete_session_id) |id| self.allocator.free(id);
         self.pending_delete_session_id = null;
+    }
+
+    pub fn clearPendingClear(self: *State) void {
+        if (self.pending_clear_session_id) |id| self.allocator.free(id);
+        self.pending_clear_session_id = null;
     }
 
     fn clearPromptOverlay(self: *State) void {
@@ -248,6 +258,7 @@ pub const Outcome = enum {
     sidebar_activate,
     create_sub_session,
     delete_session_requested,
+    clear_session_requested,
     overlay_attach_selected,
 };
 
@@ -276,12 +287,12 @@ pub fn ownsKeyBeforeGlobal(s: *const State, key: vaxis.Key) bool {
         return widgets.textInputOwnsKey(key);
     }
 
-    if (s.pending_delete_session_id != null) {
+    if (s.pending_delete_session_id != null or s.pending_clear_session_id != null) {
         if (key.matches(vaxis.Key.enter, .{}) or key.matches(vaxis.Key.escape, .{})) return true;
     }
 
     if (key.matches('/', .{}) or key.matches('j', .{}) or key.matches('k', .{})) return true;
-    if (key.matches('a', .{}) or key.matches('d', .{}) or key.matches(vaxis.Key.enter, .{})) return true;
+    if (key.matches('a', .{}) or key.matches('d', .{}) or key.matches('c', .{}) or key.matches(vaxis.Key.enter, .{})) return true;
     if (key.matches(vaxis.Key.down, .{}) or key.matches(vaxis.Key.up, .{})) return true;
     return false;
 }
@@ -371,8 +382,12 @@ pub fn handleKeyWithHistory(s: *State, key: vaxis.Key, cfg: *const config.Config
     if (s.pending_delete_session_id != null and key.matches(vaxis.Key.enter, .{})) {
         return .delete_session_requested;
     }
-    if (s.pending_delete_session_id != null and key.matches(vaxis.Key.escape, .{})) {
+    if (s.pending_clear_session_id != null and key.matches(vaxis.Key.enter, .{})) {
+        return .clear_session_requested;
+    }
+    if ((s.pending_delete_session_id != null or s.pending_clear_session_id != null) and key.matches(vaxis.Key.escape, .{})) {
         s.clearPendingDelete();
+        s.clearPendingClear();
         return .none;
     }
     if (key.matches(vaxis.Key.escape, .{})) return .back;
@@ -394,6 +409,7 @@ pub fn handleKeyWithHistory(s: *State, key: vaxis.Key, cfg: *const config.Config
     }
     if (key.matches('a', .{})) return .create_sub_session;
     if (key.matches('d', .{})) return .delete_session_requested;
+    if (key.matches('c', .{})) return .clear_session_requested;
 
     if (cfg.lookup(.session, key)) |action| {
         if (handleSessionAction(s, action)) |outcome| return outcome;
@@ -455,11 +471,13 @@ fn startSidebarSearch(s: *State) void {
     s.focus = .sidebar;
     s.sidebar_selected = 0;
     s.clearPendingDelete();
+    s.clearPendingClear();
 }
 
 fn moveSidebarSelection(s: *State, direction: SidebarDirection) void {
     s.focus = .sidebar;
     s.clearPendingDelete();
+    s.clearPendingClear();
     switch (direction) {
         .next => s.sidebar_selected +|= 1,
         .prev => s.sidebar_selected -|= 1,
@@ -834,6 +852,7 @@ fn handleSessionAction(s: *State, action: config.Action) ?Outcome {
         },
         .create_sub_session => .create_sub_session,
         .delete_session => .delete_session_requested,
+        .clear_session => .clear_session_requested,
         .next_session => blk: {
             moveSidebarSelection(s, .next);
             break :blk .none;
@@ -1050,7 +1069,7 @@ fn drawFooter(a: std.mem.Allocator, foot: vaxis.Window, p: theme.Palette, cfg: *
 
     const row: u16 = if (foot.height > 1) 1 else 0;
     const left_text = if (mode == .normal and focus == .sidebar)
-        try std.fmt.allocPrint(a, "[/] search    [j/k] agents    [enter] open    [a] new agent    [d] delete    [i] insert", .{})
+        try std.fmt.allocPrint(a, "[/] search    [j/k] agents    [enter] open    [a] new agent    [c] clear    [d] delete    [i] insert", .{})
     else switch (mode) {
         .insert => if (busy)
             try std.fmt.allocPrint(a, "[esc] normal    [esc esc] cancel request    [enter] run    [ctrl+u/d] scroll", .{})
@@ -1487,7 +1506,18 @@ pub fn requestDelete(s: *State, session_id: []const u8) !bool {
         if (std.mem.eql(u8, pending, session_id)) return true;
     }
     s.clearPendingDelete();
+    s.clearPendingClear();
     s.pending_delete_session_id = try s.allocator.dupe(u8, session_id);
+    return false;
+}
+
+pub fn requestClear(s: *State, session_id: []const u8) !bool {
+    if (s.pending_clear_session_id) |pending| {
+        if (std.mem.eql(u8, pending, session_id)) return true;
+    }
+    s.clearPendingDelete();
+    s.clearPendingClear();
+    s.pending_clear_session_id = try s.allocator.dupe(u8, session_id);
     return false;
 }
 
@@ -4132,6 +4162,10 @@ fn drawPrompt(win: vaxis.Window, p: theme.Palette, s: *State) void {
                     .{ .text = " app plan", .style = .{ .fg = p.dim, .bg = p.bg } },
                     .{ .text = "·", .style = .{ .fg = p.border, .bg = p.bg } },
                     .{ .text = " ", .style = .{ .bg = p.bg } },
+                    .{ .text = "[/clear]", .style = .{ .fg = p.text, .bg = p.surface_select, .bold = true } },
+                    .{ .text = " clear session", .style = .{ .fg = p.dim, .bg = p.bg } },
+                    .{ .text = "·", .style = .{ .fg = p.border, .bg = p.bg } },
+                    .{ .text = " ", .style = .{ .bg = p.bg } },
                     .{ .text = "[⇧Tab]", .style = .{ .fg = p.text, .bg = p.surface_select, .bold = true } },
                     .{ .text = " plan mode", .style = .{ .fg = p.dim, .bg = p.bg } },
                 };
@@ -5195,6 +5229,7 @@ fn testConfig() !config.Config {
         \\    search_sessions: "/"
         \\    create_sub_session: "a"
         \\    delete_session: "d"
+        \\    clear_session: "c"
         \\    next_session: ["j", "down"]
         \\    prev_session: ["k", "up"]
         \\    toggle_inspector: "I"
@@ -5547,13 +5582,14 @@ test "sidebar search treats letter shortcuts as text input" {
     try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'k', .text = "k" }, &cfg));
     try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'a', .text = "a" }, &cfg));
     try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'd', .text = "d" }, &cfg));
+    try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'c', .text = "c" }, &cfg));
     try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = '?', .text = "?" }, &cfg));
     try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = 'q', .text = "q" }, &cfg));
     try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = '/', .text = "/" }, &cfg));
 
     const query = try sidebarSearchQuery(std.testing.allocator, &s);
     defer std.testing.allocator.free(query);
-    try std.testing.expectEqualStrings("jkad?q/", query);
+    try std.testing.expectEqualStrings("jkadc?q/", query);
     try std.testing.expectEqual(@as(u32, 0), s.sidebar_selected);
 
     try std.testing.expectEqual(Outcome.none, try handleKey(&s, .{ .codepoint = vaxis.Key.down }, &cfg));
@@ -5575,6 +5611,19 @@ test "delete confirmation requires repeated delete or enter" {
     try std.testing.expect(s.pending_delete_session_id == null);
 }
 
+test "clear confirmation requires repeated clear or enter" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+
+    try std.testing.expect(!try requestClear(&s, "s1"));
+    try std.testing.expect(s.pending_clear_session_id != null);
+    try std.testing.expect(try requestClear(&s, "s1"));
+    s.clearPendingClear();
+    try std.testing.expect(!try requestClear(&s, "s2"));
+    s.clearPendingClear();
+    try std.testing.expect(s.pending_clear_session_id == null);
+}
+
 test "session switch reset enters insert mode with prompt focus" {
     var s = State.init(std.testing.allocator);
     defer s.deinit();
@@ -5589,6 +5638,7 @@ test "session switch reset enters insert mode with prompt focus" {
     s.sidebar_search_active = true;
     try s.sidebar_query.insertSliceAtCursor("sql");
     _ = try requestDelete(&s, "s1");
+    _ = try requestClear(&s, "s1");
 
     s.resetForSessionSwitch();
 
@@ -5601,6 +5651,7 @@ test "session switch reset enters insert mode with prompt focus" {
     try std.testing.expect(!s.sidebar_search_active);
     try std.testing.expectEqual(@as(usize, 0), s.sidebar_query.buf.realLength());
     try std.testing.expect(s.pending_delete_session_id == null);
+    try std.testing.expect(s.pending_clear_session_id == null);
 }
 
 test "session switch reset clears plan mode attachments and overlay" {

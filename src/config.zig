@@ -25,6 +25,7 @@ pub const Action = enum {
     search_sessions,
     create_sub_session,
     delete_session,
+    clear_session,
     next_session,
     prev_session,
     toggle_inspector,
@@ -149,6 +150,7 @@ const session_fallback_bindings = [_]Binding{
     .{ .codepoint = '/', .mods = .{}, .action = .search_sessions, .display = "/" },
     .{ .codepoint = 'a', .mods = .{}, .action = .create_sub_session, .display = "a" },
     .{ .codepoint = 'd', .mods = .{}, .action = .delete_session, .display = "d" },
+    .{ .codepoint = 'c', .mods = .{}, .action = .clear_session, .display = "c" },
     .{ .codepoint = 'j', .mods = .{}, .action = .next_session, .display = "j" },
     .{ .codepoint = vaxis.Key.down, .mods = .{}, .action = .next_session, .display = "down" },
     .{ .codepoint = 'd', .mods = .{ .ctrl = true }, .action = .scroll_down, .display = "ctrl+d" },
@@ -636,11 +638,13 @@ test "session falls back to vi and arrow scrolling bindings" {
     const k_slash: vaxis.Key = .{ .codepoint = '/', .text = "/" };
     const k_a: vaxis.Key = .{ .codepoint = 'a', .text = "a" };
     const k_d: vaxis.Key = .{ .codepoint = 'd', .text = "d" };
+    const k_c: vaxis.Key = .{ .codepoint = 'c', .text = "c" };
 
     try std.testing.expectEqual(@as(?Action, .enter_insert), cfg.lookup(.session, k_i));
     try std.testing.expectEqual(@as(?Action, .search_sessions), cfg.lookup(.session, k_slash));
     try std.testing.expectEqual(@as(?Action, .create_sub_session), cfg.lookup(.session, k_a));
     try std.testing.expectEqual(@as(?Action, .delete_session), cfg.lookup(.session, k_d));
+    try std.testing.expectEqual(@as(?Action, .clear_session), cfg.lookup(.session, k_c));
     try std.testing.expectEqual(@as(?Action, .next_session), cfg.lookup(.session, k_j));
     try std.testing.expectEqual(@as(?Action, .next_session), cfg.lookup(.session, k_down));
     try std.testing.expectEqual(@as(?Action, .scroll_down), cfg.lookup(.session, k_ctrl_d));
