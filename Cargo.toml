@@ -1,0 +1,35 @@
+[package]
+name = "atelier"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "a studio for coding agents"
+
+[[bin]]
+name = "atelier"
+path = "src/main.rs"
+
+[dependencies]
+ratatui = "0.30"
+crossterm = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+saphyr = "0.0.11"
+unicode-width = "0.2"
+unicode-segmentation = "1"
+imagesize = "0.15"
+walkdir = "2"
+libc = "0.2"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+tracing-appender = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+# Keep integer overflow trapping in release, matching Zig's ReleaseSafe. The
+# layout code does a lot of u16 arithmetic at small terminal sizes; a silent
+# wrap would paint garbage instead of failing loudly.
+overflow-checks = true

@@ -1,0 +1,703 @@
+//! The session screen: sidebar, timeline, composer and inspector.
+//!
+//! Ports `screens/session.zig`, the largest file in the original tree. Split
+//! here by concern; this module owns the shared [`State`] and the layout math
+//! every other part depends on.
+
+pub mod attachments;
+pub mod composer;
+pub mod inspector;
+pub mod keys;
+pub mod markdown;
+pub mod render;
+pub mod sidebar;
+pub mod submission;
+pub mod timeline;
+
+use crate::ui::textbuf::TextBuf;
+
+/// Vertical rows the composer's input area may grow to.
+pub const MAX_PROMPT_INPUT_ROWS: u16 = 10;
+/// Rows a single scroll action moves the timeline.
+pub const TIMELINE_SCROLL_STEP: u16 = 5;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Focus {
+    Prompt,
+    Timeline,
+    Sidebar,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Normal,
+    Insert,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PromptMode {
+    Build,
+    Plan,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OverlayKind {
+    SessionPicker,
+    FilePicker,
+}
+
+#[derive(Debug)]
+pub struct PromptOverlay {
+    pub kind: OverlayKind,
+    pub query: TextBuf,
+    pub selected: u32,
+}
+
+impl PromptOverlay {
+    pub fn new(kind: OverlayKind) -> Self {
+        Self {
+            kind,
+            query: TextBuf::new(),
+            selected: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ImageFormat {
+    Png,
+    Jpg,
+    Jpeg,
+    Webp,
+    Gif,
+}
+
+impl ImageFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "PNG",
+            ImageFormat::Jpg => "JPG",
+            ImageFormat::Jpeg => "JPEG",
+            ImageFormat::Webp => "WEBP",
+            ImageFormat::Gif => "GIF",
+        }
+    }
+
+    pub fn from_extension(ext: &str) -> Option<ImageFormat> {
+        Some(match ext.to_ascii_lowercase().as_str() {
+            "png" => ImageFormat::Png,
+            "jpg" => ImageFormat::Jpg,
+            "jpeg" => ImageFormat::Jpeg,
+            "webp" => ImageFormat::Webp,
+            "gif" => ImageFormat::Gif,
+            _ => return None,
+        })
+    }
+}
+
+/// A context chip attached to the next prompt.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Attachment {
+    File {
+        relative_path: String,
+        label: String,
+    },
+    Image {
+        absolute_path: String,
+        label: String,
+        format: ImageFormat,
+        width: u32,
+        height: u32,
+        size_bytes: u64,
+    },
+    Session {
+        session_id: String,
+        label: String,
+    },
+}
+
+impl Attachment {
+    pub fn label(&self) -> &str {
+        match self {
+            Attachment::File { label, .. }
+            | Attachment::Image { label, .. }
+            | Attachment::Session { label, .. } => label,
+        }
+    }
+
+    /// Images are chipped by basename, everything else by its label.
+    pub fn display_label(&self) -> &str {
+        match self {
+            Attachment::Image {
+                label,
+                absolute_path,
+                ..
+            } => {
+                let source = if label.is_empty() { absolute_path } else { label };
+                source.rsplit('/').next().unwrap_or(source)
+            }
+            other => other.label(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct State {
+    pub focus: Focus,
+    pub mode: Mode,
+    pub prompt_mode: PromptMode,
+    /// Rows scrolled **from the bottom**: 0 is pinned to the latest entry.
+    pub scroll: u16,
+    /// Index among *selectable* (session-kind) sidebar rows.
+    pub sidebar_selected: u32,
+    pub collapsed_projects: Vec<String>,
+    pub sidebar_search_active: bool,
+    pub sidebar_query: TextBuf,
+    pub pending_delete_session_id: Option<String>,
+    pub pending_clear_session_id: Option<String>,
+    pub inspector_open: bool,
+    pub prompt: TextBuf,
+    pub prompt_history_active: bool,
+    /// 0 is the most recent user prompt; larger is older.
+    pub prompt_history_index: usize,
+    pub attachments: Vec<Attachment>,
+    pub overlay: Option<PromptOverlay>,
+    /// Timeline geometry from the last frame, for mouse hit-testing.
+    pub timeline_hits: Option<timeline::TimelineHit>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl State {
+    pub fn new() -> Self {
+        Self {
+            focus: Focus::Prompt,
+            mode: Mode::Insert,
+            prompt_mode: PromptMode::Build,
+            scroll: 0,
+            sidebar_selected: 0,
+            collapsed_projects: Vec::new(),
+            sidebar_search_active: false,
+            sidebar_query: TextBuf::new(),
+            pending_delete_session_id: None,
+            pending_clear_session_id: None,
+            inspector_open: true,
+            prompt: TextBuf::new(),
+            prompt_history_active: false,
+            prompt_history_index: 0,
+            attachments: Vec::new(),
+            overlay: None,
+            timeline_hits: None,
+        }
+    }
+
+    /// Full reset. Deliberately preserves `inspector_open` — it is a user
+    /// preference, not per-session state.
+    pub fn reset(&mut self) {
+        self.reset_common();
+        self.sidebar_selected = 0;
+        self.collapsed_projects.clear();
+    }
+
+    /// Reset when switching to another session. Additionally preserves the
+    /// sidebar selection and which projects are collapsed, so the sidebar does
+    /// not jump under the user.
+    pub fn reset_for_session_switch(&mut self) {
+        self.reset_common();
+    }
+
+    fn reset_common(&mut self) {
+        self.prompt.clear();
+        self.prompt_history_active = false;
+        self.prompt_history_index = 0;
+        self.focus = Focus::Prompt;
+        self.mode = Mode::Insert;
+        self.prompt_mode = PromptMode::Build;
+        self.scroll = 0;
+        self.sidebar_search_active = false;
+        self.sidebar_query.clear();
+        self.pending_delete_session_id = None;
+        self.pending_clear_session_id = None;
+        self.attachments.clear();
+        self.overlay = None;
+    }
+
+    pub fn clear_pending_delete(&mut self) {
+        self.pending_delete_session_id = None;
+    }
+
+    pub fn clear_pending_clear(&mut self) {
+        self.pending_clear_session_id = None;
+    }
+
+    /// Two-step confirmation: the first call arms, a repeat for the same id
+    /// confirms. Arming one clears the other.
+    pub fn request_delete(&mut self, session_id: &str) -> bool {
+        if self.pending_delete_session_id.as_deref() == Some(session_id) {
+            return true;
+        }
+        self.pending_delete_session_id = Some(session_id.to_string());
+        self.pending_clear_session_id = None;
+        false
+    }
+
+    pub fn request_clear(&mut self, session_id: &str) -> bool {
+        if self.pending_clear_session_id.as_deref() == Some(session_id) {
+            return true;
+        }
+        self.pending_clear_session_id = Some(session_id.to_string());
+        self.pending_delete_session_id = None;
+        false
+    }
+
+    pub fn has_pending_confirmation(&self) -> bool {
+        self.pending_delete_session_id.is_some() || self.pending_clear_session_id.is_some()
+    }
+
+    pub fn is_project_collapsed(&self, project_id: &str) -> bool {
+        self.collapsed_projects.iter().any(|p| p == project_id)
+    }
+
+    pub fn toggle_collapsed_project(&mut self, project_id: &str) {
+        match self.collapsed_projects.iter().position(|p| p == project_id) {
+            Some(i) => {
+                self.collapsed_projects.remove(i);
+            }
+            None => self.collapsed_projects.push(project_id.to_string()),
+        }
+    }
+
+    /// Does the composer need its context row? Drives both the extra prompt
+    /// height and whether chips are drawn.
+    pub fn wants_prompt_context(&self) -> bool {
+        self.prompt_mode == PromptMode::Plan
+            || !self.attachments.is_empty()
+            || self.overlay.is_some()
+    }
+
+    pub fn toggle_prompt_mode(&mut self) {
+        self.prompt_mode = match self.prompt_mode {
+            PromptMode::Build => PromptMode::Plan,
+            PromptMode::Plan => PromptMode::Build,
+        };
+        self.overlay = None;
+        self.focus = Focus::Prompt;
+    }
+
+    pub fn open_overlay(&mut self, kind: OverlayKind) {
+        self.overlay = Some(PromptOverlay::new(kind));
+        self.focus = Focus::Prompt;
+    }
+
+    pub fn close_overlay(&mut self) {
+        self.overlay = None;
+    }
+
+    /// Add an attachment unless an equivalent one is already present.
+    pub fn append_attachment(&mut self, candidate: Attachment) -> bool {
+        let duplicate = self.attachments.iter().any(|existing| {
+            match (existing, &candidate) {
+                (
+                    Attachment::File { relative_path: a, .. },
+                    Attachment::File { relative_path: b, .. },
+                ) => a == b,
+                (
+                    Attachment::Image { absolute_path: a, .. },
+                    Attachment::Image { absolute_path: b, .. },
+                ) => a == b,
+                (
+                    Attachment::Session { session_id: a, .. },
+                    Attachment::Session { session_id: b, .. },
+                ) => a == b,
+                _ => false,
+            }
+        });
+        if duplicate {
+            return false;
+        }
+        self.attachments.push(candidate);
+        true
+    }
+}
+
+// ─── Layout ───────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionLayout {
+    pub top_h: u16,
+    pub footer_y: u16,
+    pub footer_h: u16,
+    pub workspace_y: u16,
+    pub workspace_h: u16,
+    pub sidebar_w: u16,
+    pub main_x: u16,
+    pub main_w: u16,
+    pub inspector_x: u16,
+    pub inspector_w: u16,
+    pub main_content_h: u16,
+    pub prompt_y: u16,
+    pub prompt_h: u16,
+}
+
+pub fn compute_session_layout(
+    width: u16,
+    height: u16,
+    inspector_open: bool,
+    wants_prompt_context: bool,
+    prompt_line_count: u16,
+) -> SessionLayout {
+    let top_h: u16 = if height >= 16 { 3 } else { 2 };
+    let footer_h: u16 = if height >= 20 { 2 } else { 1 };
+    let footer_y = height.saturating_sub(footer_h);
+    let workspace_y = top_h;
+    let workspace_h = if height > top_h + footer_h {
+        height - top_h - footer_h
+    } else {
+        0
+    };
+
+    let base_prompt_h: u16 = if wants_prompt_context && workspace_h >= 13 {
+        6
+    } else if workspace_h >= 12 {
+        5
+    } else if workspace_h >= 8 {
+        4
+    } else {
+        0
+    };
+    let extra_input_rows = prompt_line_count
+        .saturating_sub(1)
+        .min(MAX_PROMPT_INPUT_ROWS - 1);
+    let prompt_cap = if workspace_h > 8 {
+        workspace_h / 2
+    } else {
+        workspace_h
+    };
+    let prompt_h = if base_prompt_h == 0 {
+        0
+    } else {
+        (base_prompt_h + extra_input_rows).min(prompt_cap)
+    };
+
+    let sidebar_w: u16 = if width >= 150 {
+        40
+    } else if width >= 116 {
+        34
+    } else if width >= 84 {
+        30
+    } else {
+        0
+    };
+    let inspector_w: u16 = if !inspector_open || width < 116 {
+        0
+    } else if width >= 150 {
+        42
+    } else {
+        34
+    };
+    let main_w = width.saturating_sub(sidebar_w + inspector_w);
+    let main_x = sidebar_w;
+    let inspector_x = sidebar_w + main_w;
+    let main_content_h = workspace_h.saturating_sub(prompt_h);
+    let prompt_y = workspace_y + main_content_h;
+
+    SessionLayout {
+        top_h,
+        footer_y,
+        footer_h,
+        workspace_y,
+        workspace_h,
+        sidebar_w,
+        main_x,
+        main_w,
+        inspector_x,
+        inspector_w,
+        main_content_h,
+        prompt_y,
+        prompt_h,
+    }
+}
+
+/// Geometry of the composer card within the prompt band.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptMetrics {
+    pub card_y: u16,
+    pub card_h: u16,
+    pub inner_y: u16,
+    pub inner_h: u16,
+    pub input_row: u16,
+    pub input_h: u16,
+    pub show_context_row: bool,
+}
+
+pub fn prompt_layout_metrics(
+    win_height: u16,
+    wants_context: bool,
+    requested_input_rows: u16,
+) -> Option<PromptMetrics> {
+    let card_y: u16 = 1;
+    let remaining = win_height.checked_sub(1)?;
+    if remaining < 2 {
+        return None;
+    }
+    let max_inner_h = remaining - 2;
+    let show_context_row = wants_context && remaining >= 4;
+    let context_rows: u16 = if show_context_row { 1 } else { 0 };
+    // A lone input line gets a breathing row under the context chips.
+    let top_pad: u16 = if show_context_row && requested_input_rows <= 1 && remaining >= 5 {
+        1
+    } else {
+        0
+    };
+    let inner_h = (context_rows + top_pad + requested_input_rows.max(1)).min(max_inner_h);
+    let input_h = inner_h.checked_sub(context_rows + top_pad)?;
+    if input_h == 0 {
+        return None;
+    }
+    let card_h = 2 + inner_h;
+    if card_y + card_h > win_height {
+        return None;
+    }
+    Some(PromptMetrics {
+        card_y,
+        card_h,
+        inner_y: 1,
+        inner_h,
+        input_row: context_rows + top_pad,
+        input_h,
+        show_context_row,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_layout_gives_sidebar_and_inspector_their_full_width() {
+        let l = compute_session_layout(180, 48, true, false, 1);
+        assert_eq!(l.sidebar_w, 40);
+        assert_eq!(l.inspector_w, 42);
+        assert_eq!(l.main_x, l.sidebar_w);
+        assert_eq!(l.sidebar_w + l.main_w + l.inspector_w, 180);
+        assert_eq!(l.inspector_x, l.sidebar_w + l.main_w);
+        // The prompt sits inside the workspace band.
+        assert!(l.prompt_y >= l.workspace_y);
+        assert!(l.prompt_y + l.prompt_h <= l.workspace_y + l.workspace_h);
+    }
+
+    #[test]
+    fn narrow_terminals_collapse_the_inspector() {
+        let l = compute_session_layout(100, 40, true, false, 1);
+        assert_eq!(l.inspector_w, 0);
+        assert_eq!(l.main_x, l.sidebar_w);
+        assert_eq!(l.sidebar_w, 30);
+    }
+
+    #[test]
+    fn very_narrow_terminals_collapse_the_sidebar_too() {
+        let l = compute_session_layout(70, 40, true, false, 1);
+        assert_eq!(l.sidebar_w, 0);
+        assert_eq!(l.inspector_w, 0);
+        assert_eq!(l.main_w, 70);
+    }
+
+    #[test]
+    fn closing_the_inspector_gives_its_width_to_the_main_pane() {
+        let open = compute_session_layout(180, 48, true, false, 1);
+        let closed = compute_session_layout(180, 48, false, false, 1);
+        assert_eq!(closed.inspector_w, 0);
+        assert_eq!(closed.main_w, open.main_w + open.inspector_w);
+    }
+
+    #[test]
+    fn the_context_row_adds_exactly_one_prompt_row() {
+        let without = compute_session_layout(180, 48, true, false, 1);
+        let with = compute_session_layout(180, 48, true, true, 1);
+        assert_eq!(with.prompt_h, without.prompt_h + 1);
+    }
+
+    #[test]
+    fn multiline_prompts_grow_the_composer_up_to_the_cap() {
+        let one = compute_session_layout(180, 48, true, false, 1);
+        let three = compute_session_layout(180, 48, true, false, 3);
+        assert_eq!(three.prompt_h, one.prompt_h + 2);
+
+        // Capped at half the workspace.
+        let many = compute_session_layout(180, 48, true, false, 40);
+        assert!(many.prompt_h <= many.workspace_h / 2);
+    }
+
+    #[test]
+    fn prompt_metrics_insert_a_padding_row_for_a_single_line_with_context() {
+        let m = prompt_layout_metrics(6, true, 1).unwrap();
+        assert_eq!(m.card_h, 5);
+        assert_eq!(m.inner_h, 3);
+        assert_eq!(m.input_row, 2);
+        assert!(m.show_context_row);
+    }
+
+    #[test]
+    fn prompt_metrics_without_context_start_the_input_at_row_zero() {
+        let m = prompt_layout_metrics(8, false, 3).unwrap();
+        assert_eq!(m.input_h, 3);
+        assert_eq!(m.card_h, 5);
+        assert_eq!(m.input_row, 0);
+        assert!(!m.show_context_row);
+    }
+
+    #[test]
+    fn prompt_metrics_bail_when_there_is_no_room() {
+        assert!(prompt_layout_metrics(0, false, 1).is_none());
+        assert!(prompt_layout_metrics(2, false, 1).is_none());
+    }
+
+    #[test]
+    fn layout_maths_survive_pathological_sizes() {
+        for w in [0u16, 1, 2, 3, 8, 20, 70, 84, 100, 116, 150, 240] {
+            for h in [0u16, 1, 2, 3, 8, 12, 16, 20, 24, 48] {
+                for inspector in [true, false] {
+                    for context in [true, false] {
+                        for lines in [0u16, 1, 3, 40] {
+                            let l = compute_session_layout(w, h, inspector, context, lines);
+                            // Panes must tile the width exactly and stay inside
+                            // the terminal.
+                            assert_eq!(l.sidebar_w + l.main_w + l.inspector_w, w);
+                            assert!(l.prompt_y + l.prompt_h <= h.max(l.prompt_y));
+                            assert!(l.workspace_y + l.workspace_h <= h.max(l.workspace_y));
+                            let _ = prompt_layout_metrics(l.prompt_h, context, lines);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reset_preserves_the_inspector_preference() {
+        let mut s = State::new();
+        s.inspector_open = false;
+        s.scroll = 12;
+        s.reset();
+        assert!(!s.inspector_open, "inspector visibility is a user preference");
+        assert_eq!(s.scroll, 0);
+        assert_eq!(s.mode, Mode::Insert);
+        assert_eq!(s.focus, Focus::Prompt);
+    }
+
+    #[test]
+    fn session_switch_preserves_sidebar_selection_and_collapse_state() {
+        let mut s = State::new();
+        s.sidebar_selected = 3;
+        s.toggle_collapsed_project("dojo");
+        s.prompt.insert_at_cursor("draft");
+
+        s.reset_for_session_switch();
+        assert_eq!(s.sidebar_selected, 3);
+        assert!(s.is_project_collapsed("dojo"));
+        assert!(s.prompt.is_empty());
+
+        s.reset();
+        assert_eq!(s.sidebar_selected, 0);
+        assert!(!s.is_project_collapsed("dojo"));
+    }
+
+    #[test]
+    fn reset_clears_plan_mode_attachments_and_overlay() {
+        let mut s = State::new();
+        s.prompt_mode = PromptMode::Plan;
+        s.append_attachment(Attachment::File {
+            relative_path: "a.rs".into(),
+            label: "a.rs".into(),
+        });
+        s.open_overlay(OverlayKind::FilePicker);
+        s.reset();
+        assert_eq!(s.prompt_mode, PromptMode::Build);
+        assert!(s.attachments.is_empty());
+        assert!(s.overlay.is_none());
+    }
+
+    #[test]
+    fn delete_and_clear_confirmations_are_two_step_and_mutually_exclusive() {
+        let mut s = State::new();
+        // First press arms, second confirms. Confirming does not disarm — the
+        // caller clears once the deletion actually succeeds.
+        assert!(!s.request_delete("a"));
+        assert!(s.request_delete("a"));
+        s.clear_pending_delete();
+        assert!(!s.request_delete("a"), "cleared, so this re-arms");
+
+        // Arming a different id restarts the confirmation.
+        assert!(!s.request_delete("b"));
+        assert!(s.request_delete("b"));
+
+        // Arming clear disarms delete, and vice versa.
+        assert!(!s.request_clear("a"));
+        assert!(s.pending_delete_session_id.is_none());
+        assert!(s.request_clear("a"));
+        assert!(!s.request_delete("a"));
+        assert!(s.pending_clear_session_id.is_none());
+    }
+
+    #[test]
+    fn attachments_dedupe_by_identity() {
+        let mut s = State::new();
+        let f = || Attachment::File {
+            relative_path: "src/main.rs".into(),
+            label: "src/main.rs".into(),
+        };
+        assert!(s.append_attachment(f()));
+        assert!(!s.append_attachment(f()));
+        assert_eq!(s.attachments.len(), 1);
+
+        assert!(s.append_attachment(Attachment::Session {
+            session_id: "s1".into(),
+            label: "one".into()
+        }));
+        assert!(!s.append_attachment(Attachment::Session {
+            session_id: "s1".into(),
+            label: "different label".into()
+        }));
+        assert_eq!(s.attachments.len(), 2);
+    }
+
+    #[test]
+    fn image_chips_display_their_basename() {
+        let a = Attachment::Image {
+            absolute_path: "/tmp/shots/Screenshot 2026-05-12.png".into(),
+            label: "shots/Screenshot 2026-05-12.png".into(),
+            format: ImageFormat::Png,
+            width: 10,
+            height: 10,
+            size_bytes: 100,
+        };
+        assert_eq!(a.display_label(), "Screenshot 2026-05-12.png");
+    }
+
+    #[test]
+    fn wants_prompt_context_tracks_plan_mode_attachments_and_overlays() {
+        let mut s = State::new();
+        assert!(!s.wants_prompt_context());
+        s.prompt_mode = PromptMode::Plan;
+        assert!(s.wants_prompt_context());
+        s.prompt_mode = PromptMode::Build;
+        s.open_overlay(OverlayKind::SessionPicker);
+        assert!(s.wants_prompt_context());
+        s.close_overlay();
+        assert!(!s.wants_prompt_context());
+    }
+
+    #[test]
+    fn toggling_prompt_mode_closes_any_overlay() {
+        let mut s = State::new();
+        s.open_overlay(OverlayKind::FilePicker);
+        s.toggle_prompt_mode();
+        assert_eq!(s.prompt_mode, PromptMode::Plan);
+        assert!(s.overlay.is_none());
+        assert_eq!(s.focus, Focus::Prompt);
+    }
+}
