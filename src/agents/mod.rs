@@ -17,6 +17,7 @@ use crate::ui::text::{trim_ascii_ws, trim_ascii_ws_start};
 
 pub const PLAN_COMMAND: &str = "/plan";
 pub const CLEAR_COMMAND: &str = "/clear";
+pub const MODEL_COMMAND: &str = "/model";
 
 /// Backend-agnostic planning instructions.
 ///
@@ -82,6 +83,11 @@ pub fn plan_command_body(raw: &str) -> Option<&str> {
 /// Is this prompt the app-level `/clear` command? Exact match only.
 pub fn clear_command(raw: &str) -> bool {
     trim_ascii_ws(raw) == CLEAR_COMMAND
+}
+
+/// Is this prompt the app-level `/model` command? Exact match only.
+pub fn model_command(raw: &str) -> bool {
+    trim_ascii_ws(raw) == MODEL_COMMAND
 }
 
 /// Wrap a request in the universal planning instructions.
@@ -162,6 +168,15 @@ mod tests {
         assert!(!clear_command("/clear history"));
         assert!(!clear_command("/clearer"));
         assert!(!clear_command("please /clear"));
+    }
+
+    #[test]
+    fn model_command_accepts_only_the_exact_command() {
+        assert!(model_command("/model"));
+        assert!(model_command("  /model\n"));
+        assert!(!model_command("/models"));
+        assert!(!model_command("/model sonnet"));
+        assert!(!model_command("please /model"));
     }
 
     #[test]

@@ -26,6 +26,9 @@ pub enum Outcome {
     DeleteSessionRequested,
     ClearSessionRequested,
     OverlayAttachSelected,
+    /// `/model` was typed: the app resolves the backend's model list (pi's is
+    /// fetched from the CLI) and opens the picker.
+    OpenModelPicker,
 }
 
 /// Does the session screen claim this key before the global keymap?
@@ -195,6 +198,11 @@ fn handle_insert_key(state: &mut State, key: &Key, cfg: &Config, log: &[LogEntry
         cancel_history_recall(state);
     }
     state.prompt.handle_key(key);
+    // `/model` opens the picker live, as soon as the composer spells it out.
+    if crate::agents::model_command(state.prompt.as_str()) {
+        state.prompt.clear();
+        return Outcome::OpenModelPicker;
+    }
     Outcome::None
 }
 
@@ -473,6 +481,38 @@ mod tests {
 
         handle_key(&mut s, &Key::ch('#'), &cfg);
         assert_eq!(s.overlay.as_ref().unwrap().kind, OverlayKind::FilePicker);
+    }
+
+    #[test]
+    fn typing_slash_model_requests_the_picker_and_clears_the_prompt() {
+        let cfg = cfg();
+        let mut s = State::new();
+        type_ascii(&mut s, &cfg, "/mode");
+        assert_eq!(
+            handle_key(&mut s, &Key::ch('l'), &cfg),
+            Outcome::OpenModelPicker
+        );
+        assert!(s.prompt.is_empty());
+
+        // Once the app opens the overlay, further typing lands in its filter
+        // query, not the composer.
+        s.open_overlay(OverlayKind::ModelPicker);
+        handle_key(&mut s, &Key::ch('x'), &cfg);
+        assert_eq!(s.overlay.as_ref().unwrap().query.as_str(), "x");
+        assert!(s.prompt.is_empty());
+
+        // Esc discards the command entirely.
+        handle_key(&mut s, &Key::new(Code::Escape, Mods::NONE), &cfg);
+        assert!(s.overlay.is_none());
+        assert!(s.prompt.is_empty());
+
+        // Backspacing a pasted longer command down to `/model` also triggers.
+        s.prompt.insert_at_cursor("/modelz");
+        assert_eq!(
+            handle_key(&mut s, &Key::new(Code::Backspace, Mods::NONE), &cfg),
+            Outcome::OpenModelPicker
+        );
+        assert!(s.prompt.is_empty());
     }
 
     #[test]

@@ -2,7 +2,8 @@
 # User keys override defaults; anything omitted keeps the built-in value.
 
 defaults:
-  model: opus-4.6
+  # A claude tier alias (fable/opus/sonnet/haiku) or any id from MODELS.
+  model: opus
   project_dir: ~/code
   user:
     # Shown in the dashboard greeting. Blank → falls back to $USER capitalized.

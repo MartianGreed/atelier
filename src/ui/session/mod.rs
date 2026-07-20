@@ -44,6 +44,51 @@ pub enum PromptMode {
 pub enum OverlayKind {
     SessionPicker,
     FilePicker,
+    ModelPicker,
+}
+
+/// One row of the `/model` picker. Owned strings because pi's list is fetched
+/// from the CLI at runtime, not hardcoded.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+
+/// The built-in catalog entries for one backend, from [`MODELS`].
+pub fn builtin_model_options(backend: &str) -> Vec<ModelOption> {
+    crate::ui::new_session::MODELS
+        .iter()
+        .filter(|m| m.backend == backend)
+        .map(|m| ModelOption {
+            id: m.id.to_string(),
+            label: m.label.to_string(),
+            description: m.description.to_string(),
+        })
+        .collect()
+}
+
+/// The picker rows for the current overlay query. Shared by render and
+/// selection so the drawn list and the applied index can never diverge.
+pub fn filter_model_options<'a>(options: &'a [ModelOption], query: &str) -> Vec<&'a ModelOption> {
+    let q = query.trim().to_ascii_lowercase();
+    options
+        .iter()
+        .filter(|m| {
+            q.is_empty()
+                || m.id.to_ascii_lowercase().contains(&q)
+                || m.label.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// Is this catalog entry the session's stored model? Also matches versioned
+/// legacy ids against today's tier aliases ("opus-4.6" ↔ "opus").
+pub fn model_matches(candidate_id: &str, session_model: &str) -> bool {
+    session_model == candidate_id
+        || (session_model.starts_with(candidate_id)
+            && session_model.as_bytes().get(candidate_id.len()) == Some(&b'-'))
 }
 
 #[derive(Debug)]
@@ -162,6 +207,8 @@ pub struct State {
     pub prompt_history_index: usize,
     pub attachments: Vec<Attachment>,
     pub overlay: Option<PromptOverlay>,
+    /// Rows the model picker offers; refreshed each time the overlay opens.
+    pub model_options: Vec<ModelOption>,
     /// Timeline geometry from the last frame, for mouse hit-testing.
     pub timeline_hits: Option<timeline::TimelineHit>,
 }
@@ -191,6 +238,7 @@ impl State {
             prompt_history_index: 0,
             attachments: Vec::new(),
             overlay: None,
+            model_options: Vec::new(),
             timeline_hits: None,
         }
     }
@@ -689,6 +737,40 @@ mod tests {
         assert!(s.wants_prompt_context());
         s.close_overlay();
         assert!(!s.wants_prompt_context());
+    }
+
+    #[test]
+    fn builtin_model_options_scope_to_the_backend() {
+        let claude: Vec<String> = builtin_model_options("claude")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(claude, ["fable", "opus", "sonnet", "haiku"]);
+        assert_eq!(builtin_model_options("codex").len(), 1);
+        assert!(builtin_model_options("mock").is_empty());
+    }
+
+    #[test]
+    fn filter_model_options_narrows_by_id_and_label() {
+        let options = builtin_model_options("claude");
+        let all = filter_model_options(&options, "");
+        assert_eq!(all.len(), 4);
+        let narrowed: Vec<&str> = filter_model_options(&options, " Ha ")
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(narrowed, ["haiku"]);
+        assert!(filter_model_options(&options, "codex").is_empty());
+    }
+
+    #[test]
+    fn model_matches_accepts_exact_and_versioned_legacy_ids() {
+        assert!(model_matches("opus", "opus"));
+        assert!(model_matches("opus", "opus-4.6"));
+        assert!(model_matches("sonnet", "sonnet-4.6"));
+        assert!(!model_matches("opus", "opusx"));
+        assert!(!model_matches("opus", "sonnet"));
+        assert!(model_matches("anthropic/claude-fable-5", "anthropic/claude-fable-5"));
     }
 
     #[test]

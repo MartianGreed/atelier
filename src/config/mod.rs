@@ -52,7 +52,7 @@ pub struct Defaults {
 impl Default for Defaults {
     fn default() -> Self {
         Self {
-            model: "opus-4.6".into(),
+            model: "opus".into(),
             project_dir: "~/code".into(),
             user: UserInfo::default(),
         }
@@ -636,7 +636,7 @@ keymap:
     #[test]
     fn shipped_defaults_carry_expected_values() {
         let cfg = parse(DEFAULT_YAML).unwrap();
-        assert_eq!(cfg.defaults.model, "opus-4.6");
+        assert_eq!(cfg.defaults.model, "opus");
         assert_eq!(cfg.defaults.project_dir, "~/code");
         assert_eq!(cfg.terminal.min_cols, 120);
         assert_eq!(cfg.terminal.min_rows, 40);

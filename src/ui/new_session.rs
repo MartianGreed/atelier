@@ -21,22 +21,33 @@ pub struct Model {
 }
 
 /// Order matters: this is the picker order and `selected_model` indexes it.
-pub const MODELS: [Model; 6] = [
+///
+/// The claude ids are the CLI's tier aliases ("an alias for the latest model,
+/// e.g. 'fable', 'opus', or 'sonnet'" per `claude --help`), so they keep
+/// resolving to the newest version of each tier; the labels name the current
+/// versions.
+pub const MODELS: [Model; 7] = [
     Model {
-        id: "opus-4.6",
-        label: "Claude Opus",
+        id: "fable",
+        label: "Claude Fable 5",
+        backend: "claude",
+        description: "Mythos-tier reasoning above Opus for the hardest work.",
+    },
+    Model {
+        id: "opus",
+        label: "Claude Opus 4.8",
         backend: "claude",
         description: "Deep reasoning for complex rewrites and architecture.",
     },
     Model {
-        id: "sonnet-4.6",
-        label: "Claude Sonnet",
+        id: "sonnet",
+        label: "Claude Sonnet 5",
         backend: "claude",
         description: "Balanced speed and quality for most coding tasks.",
     },
     Model {
-        id: "haiku-4.5",
-        label: "Claude Haiku",
+        id: "haiku",
+        label: "Claude Haiku 4.5",
         backend: "claude",
         description: "Fast and affordable for small tasks and refactors.",
     },
@@ -122,14 +133,15 @@ impl State {
         self.project.insert_at_cursor(&session.project_id);
 
         self.selected_model = 0;
+        let matches = crate::ui::session::model_matches;
         for (i, m) in MODELS.iter().enumerate() {
-            if m.id == session.model {
+            if matches(m.id, &session.model) {
                 self.selected_model = i as u8;
                 break;
             }
         }
         // Only fall back to a backend match when the model id didn't resolve.
-        if MODELS[self.selected_model as usize].id != session.model {
+        if !matches(MODELS[self.selected_model as usize].id, &session.model) {
             for (i, m) in MODELS.iter().enumerate() {
                 if m.backend == session.backend {
                     self.selected_model = i as u8;
@@ -645,7 +657,7 @@ mod tests {
 
     #[test]
     fn default_agent_selects_matching_model() {
-        let cfg = cfg_with("pi", "opus-4.6");
+        let cfg = cfg_with("pi", "opus");
         let mut s = State::new();
         s.apply_defaults(&cfg);
         assert_eq!(MODELS[s.selected_model as usize].backend, "pi");
@@ -653,10 +665,10 @@ mod tests {
 
     #[test]
     fn default_agent_and_model_together_pick_the_exact_entry() {
-        let cfg = cfg_with("claude", "sonnet-4.6");
+        let cfg = cfg_with("claude", "sonnet");
         let mut s = State::new();
         s.apply_defaults(&cfg);
-        assert_eq!(MODELS[s.selected_model as usize].id, "sonnet-4.6");
+        assert_eq!(MODELS[s.selected_model as usize].id, "sonnet");
     }
 
     #[test]
@@ -679,7 +691,8 @@ mod tests {
         let mut s = State::new();
         s.prefill_from_session(&session);
         assert_eq!(s.project.as_str(), "dojo");
-        assert_eq!(s.selected_model, 1);
+        // The legacy "sonnet-4.6" id resolves onto today's "sonnet" entry.
+        assert_eq!(MODELS[s.selected_model as usize].id, "sonnet");
         assert_eq!(s.focused, Block::Task);
         assert!(s.task.is_empty());
     }
@@ -736,13 +749,14 @@ mod tests {
 
     #[test]
     fn model_picker_wraps_in_both_directions() {
+        let last = (MODELS.len() - 1) as u8;
         let mut s = State::new();
         s.focused = Block::Model;
-        s.selected_model = 5;
+        s.selected_model = last;
         handle_key(&mut s, &Key::new(Code::Right, Mods::NONE));
         assert_eq!(s.selected_model, 0);
         handle_key(&mut s, &Key::new(Code::Left, Mods::NONE));
-        assert_eq!(s.selected_model, 5);
+        assert_eq!(s.selected_model, last);
     }
 
     #[test]
@@ -751,11 +765,11 @@ mod tests {
         type_str(&mut s, "dojo");
         s.focused = Block::Task;
         type_str(&mut s, "  explain this project  ");
-        s.selected_model = 1;
+        s.selected_model = 2;
 
         let out = build_submission_at(&mut s, 0x1938a2c4f01);
         assert_eq!(out.session.project_id, "dojo");
-        assert_eq!(out.session.model, "sonnet-4.6");
+        assert_eq!(out.session.model, "sonnet");
         assert_eq!(out.session.backend, "claude");
         assert_eq!(out.session.status_text, "starting up…");
         assert_eq!(out.session.title, "dojo — new session");

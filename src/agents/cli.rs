@@ -157,12 +157,19 @@ impl Backend for Adapter {
         prompt: &str,
         cwd: Option<&Path>,
     ) -> Result<()> {
+        let model = sp
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.model)
+            .unwrap_or_default();
         let ctx = TurnCtx {
             kind: self.kind,
             bin: self.bin.clone(),
             extra_args: self.extra_args.clone(),
             session_id: session_id.to_string(),
             prompt: prompt.to_string(),
+            model,
             cwd: cwd.map(Path::to_path_buf),
             sp,
         };
@@ -181,6 +188,7 @@ struct TurnCtx {
     extra_args: Vec<String>,
     session_id: String,
     prompt: String,
+    model: String,
     cwd: Option<PathBuf>,
     sp: Arc<dyn StateProvider>,
 }
@@ -189,7 +197,7 @@ fn worker_main(ctx: TurnCtx, tracker: ActiveTable) {
     let sp = ctx.sp.as_ref();
     let sid = ctx.session_id.as_str();
 
-    let argv = build_argv(ctx.kind, &ctx.bin, &ctx.extra_args, &ctx.prompt);
+    let argv = build_argv(ctx.kind, &ctx.bin, &ctx.extra_args, &ctx.model, &ctx.prompt);
     let argv = maybe_wrap_with_node_path(ctx.kind, argv);
 
     let mut child = match spawn_child(&argv, ctx.cwd.as_deref()) {
@@ -335,7 +343,13 @@ fn tail_text(bytes: &[u8]) -> String {
 
 /// Exact argv per backend. Every default is added only when the user's own
 /// `args` didn't already supply it.
-pub fn build_argv(kind: Kind, bin: &str, extra_args: &[String], prompt: &str) -> Vec<String> {
+pub fn build_argv(
+    kind: Kind,
+    bin: &str,
+    extra_args: &[String],
+    model: &str,
+    prompt: &str,
+) -> Vec<String> {
     let mut argv: Vec<String> = Vec::with_capacity(extra_args.len() + 6);
     argv.push(bin.to_string());
     argv.extend(extra_args.iter().cloned());
@@ -399,8 +413,92 @@ pub fn build_argv(kind: Kind, bin: &str, extra_args: &[String], prompt: &str) ->
         argv.push("-p".into());
     }
 
+    // Model. Only when the session stores a real choice: the single-entry
+    // backends' placeholder ids ("codex", "opencode", "pi") equal the backend
+    // name and mean "the CLI's default".
+    if !model.is_empty() && model != kind.as_str() && !has_flag_name(extra_args, "--model") {
+        match kind {
+            Kind::Claude => argv.push(format!("--model={}", claude_model_arg(model))),
+            Kind::Codex => {
+                if !has_any(extra_args, &["-m"]) {
+                    argv.push("--model".into());
+                    argv.push(model.to_string());
+                }
+            }
+            // pi accepts `--model provider/id`, which is exactly what the
+            // picker stores from `pi --list-models`.
+            Kind::Pi => {
+                argv.push("--model".into());
+                argv.push(model.to_string());
+            }
+            // opencode wants `--model provider/model`; no catalog is wired
+            // for it yet, so its placeholder id never reaches this branch.
+            Kind::Opencode => {}
+        }
+    }
+
     argv.push(prompt.to_string());
     argv
+}
+
+/// Map atelier's stored model ids to what the claude CLI accepts. The tier
+/// aliases float to the latest version of each tier, which is what the picker
+/// promises; versioned legacy ids ("opus-4.6") collapse onto their alias, and
+/// unknown ids pass through untouched so user-customized values still work.
+fn claude_model_arg(model: &str) -> &str {
+    match model {
+        m if m.starts_with("fable") => "fable",
+        m if m.starts_with("opus") => "opus",
+        m if m.starts_with("sonnet") => "sonnet",
+        m if m.starts_with("haiku") => "haiku",
+        other => other,
+    }
+}
+
+/// Ask the pi CLI for its model catalog. Blocking, so callers should cache;
+/// the table looks like `provider  model  context  max-out  thinking  images`.
+pub fn list_pi_models(bin: &str) -> Result<Vec<crate::ui::session::ModelOption>> {
+    let argv = maybe_wrap_with_node_path(
+        Kind::Pi,
+        vec![bin.to_string(), "--list-models".to_string()],
+    );
+    let (program, args) = argv.split_first().context("empty argv")?;
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("running {bin} --list-models"))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "{bin} --list-models failed: {}",
+            tail_text(&output.stderr)
+        );
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut models = Vec::new();
+    for line in text.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(provider), Some(model)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        // Header row.
+        if provider == "provider" {
+            continue;
+        }
+        let context = cols.next().unwrap_or("");
+        let max_out = cols.next().unwrap_or("");
+        let description = if context.is_empty() {
+            provider.to_string()
+        } else {
+            format!("{provider} · {context} ctx · {max_out} out")
+        };
+        models.push(crate::ui::session::ModelOption {
+            id: format!("{provider}/{model}"),
+            label: model.to_string(),
+            description,
+        });
+    }
+    Ok(models)
 }
 
 fn has_any(args: &[String], needles: &[&str]) -> bool {
@@ -656,7 +754,7 @@ mod tests {
 
     #[test]
     fn claude_default_argv() {
-        let argv = build_argv(Kind::Claude, "claude", &[], "do it");
+        let argv = build_argv(Kind::Claude, "claude", &[], "", "do it");
         assert_eq!(
             argv,
             args(&[
@@ -672,7 +770,7 @@ mod tests {
 
     #[test]
     fn a_user_supplied_verbose_flag_is_not_duplicated() {
-        let argv = build_argv(Kind::Claude, "claude", &args(&["--verbose"]), "x");
+        let argv = build_argv(Kind::Claude, "claude", &args(&["--verbose"]), "", "x");
         assert_eq!(argv.iter().filter(|a| *a == "--verbose").count(), 1);
     }
 
@@ -680,19 +778,19 @@ mod tests {
     fn a_user_supplied_output_format_suppresses_verbose_too() {
         // If the user forces a non-stream format, we must not force --verbose
         // on them either — the whole nested block is theirs to manage.
-        let argv = build_argv(Kind::Claude, "claude", &args(&["--output-format=text"]), "x");
+        let argv = build_argv(Kind::Claude, "claude", &args(&["--output-format=text"]), "", "x");
         assert!(!argv.iter().any(|a| a == "--verbose"));
     }
 
     #[test]
     fn codex_default_argv() {
-        let argv = build_argv(Kind::Codex, "codex", &[], "do it");
+        let argv = build_argv(Kind::Codex, "codex", &[], "codex", "do it");
         assert_eq!(argv, args(&["codex", "exec", "--json", "do it"]));
     }
 
     #[test]
     fn opencode_default_argv() {
-        let argv = build_argv(Kind::Opencode, "opencode", &[], "do it");
+        let argv = build_argv(Kind::Opencode, "opencode", &[], "opencode", "do it");
         assert_eq!(
             argv,
             args(&["opencode", "run", "--format", "json", "do it"])
@@ -701,37 +799,114 @@ mod tests {
 
     #[test]
     fn pi_default_argv() {
-        let argv = build_argv(Kind::Pi, "pi", &[], "do it");
+        let argv = build_argv(Kind::Pi, "pi", &[], "pi", "do it");
         assert_eq!(argv, args(&["pi", "--mode", "json", "-p", "do it"]));
     }
 
     #[test]
     fn user_supplied_flags_suppress_the_defaults() {
-        let argv = build_argv(Kind::Claude, "claude", &args(&["-p"]), "x");
+        let argv = build_argv(Kind::Claude, "claude", &args(&["-p"]), "", "x");
         assert_eq!(argv.iter().filter(|a| *a == "--print").count(), 0);
 
         let argv = build_argv(
             Kind::Claude,
             "claude",
             &args(&["--output-format=json"]),
+            "",
             "x",
         );
         assert!(!argv.iter().any(|a| a == "--output-format=stream-json"));
         assert!(!argv.iter().any(|a| a == "--include-partial-messages"));
 
-        let argv = build_argv(Kind::Codex, "codex", &args(&["exec", "--json"]), "x");
+        let argv = build_argv(Kind::Codex, "codex", &args(&["exec", "--json"]), "", "x");
         assert_eq!(argv, args(&["codex", "exec", "--json", "x"]));
 
-        let argv = build_argv(Kind::Pi, "pi", &args(&["--mode", "text", "-p"]), "x");
+        let argv = build_argv(Kind::Pi, "pi", &args(&["--mode", "text", "-p"]), "", "x");
         assert_eq!(argv, args(&["pi", "--mode", "text", "-p", "x"]));
     }
 
     #[test]
     fn the_prompt_is_always_the_final_argument() {
         for kind in [Kind::Claude, Kind::Codex, Kind::Opencode, Kind::Pi] {
-            let argv = build_argv(kind, kind.default_bin(), &[], "the prompt");
+            let argv = build_argv(kind, kind.default_bin(), &[], "opus-4.6", "the prompt");
             assert_eq!(argv.last().unwrap(), "the prompt");
         }
+    }
+
+    #[test]
+    fn the_session_model_reaches_the_claude_argv_as_a_tier_alias() {
+        let argv = build_argv(Kind::Claude, "claude", &[], "fable", "x");
+        assert!(argv.iter().any(|a| a == "--model=fable"), "{argv:?}");
+        // Versioned legacy ids collapse onto their alias.
+        let argv = build_argv(Kind::Claude, "claude", &[], "opus-4.6", "x");
+        assert!(argv.iter().any(|a| a == "--model=opus"), "{argv:?}");
+        let argv = build_argv(Kind::Claude, "claude", &[], "haiku-4.5", "x");
+        assert!(argv.iter().any(|a| a == "--model=haiku"), "{argv:?}");
+        // Ids we don't recognize pass through untouched.
+        let argv = build_argv(Kind::Claude, "claude", &[], "claude-custom-1", "x");
+        assert!(argv.iter().any(|a| a == "--model=claude-custom-1"));
+    }
+
+    #[test]
+    fn a_picked_pi_model_is_passed_as_provider_slash_id() {
+        let argv = build_argv(Kind::Pi, "pi", &[], "anthropic/claude-fable-5", "x");
+        let pos = argv.iter().position(|a| a == "--model").expect("--model");
+        assert_eq!(argv[pos + 1], "anthropic/claude-fable-5");
+        assert_eq!(argv.last().unwrap(), "x");
+    }
+
+    #[test]
+    fn pi_model_listing_parses_the_catalog_table() {
+        let fx = Fixture::new("list-models");
+        let bin = fx.script(
+            "printf '%s\\n' \
+'provider      model                       context  max-out  thinking  images' \
+'anthropic     claude-fable-5              1M       128K     yes       yes' \
+'openai        gpt-5-codex                 400K     128K     yes       yes'",
+        );
+        let models = list_pi_models(&bin).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "anthropic/claude-fable-5");
+        assert_eq!(models[0].label, "claude-fable-5");
+        assert_eq!(models[0].description, "anthropic · 1M ctx · 128K out");
+        assert_eq!(models[1].id, "openai/gpt-5-codex");
+
+        let failing = fx.script("echo boom >&2\nexit 1");
+        assert!(list_pi_models(&failing).is_err());
+    }
+
+    #[test]
+    fn a_user_supplied_model_flag_is_not_duplicated() {
+        let argv = build_argv(
+            Kind::Claude,
+            "claude",
+            &args(&["--model=claude-x"]),
+            "opus-4.6",
+            "x",
+        );
+        assert_eq!(
+            argv.iter().filter(|a| a.starts_with("--model")).count(),
+            1
+        );
+
+        let argv = build_argv(Kind::Codex, "codex", &args(&["-m", "gpt-x"]), "o3", "x");
+        assert!(!argv.iter().any(|a| a == "--model"));
+    }
+
+    #[test]
+    fn placeholder_and_empty_models_add_no_flag() {
+        // Single-entry backends store their backend name as the model id.
+        for (kind, id) in [
+            (Kind::Codex, "codex"),
+            (Kind::Opencode, "opencode"),
+            (Kind::Pi, "pi"),
+        ] {
+            let argv = build_argv(kind, kind.default_bin(), &[], id, "x");
+            assert!(!argv.iter().any(|a| a.contains("--model")), "{argv:?}");
+        }
+        // Legacy/mock sessions may have an empty model.
+        let argv = build_argv(Kind::Claude, "claude", &[], "", "x");
+        assert!(!argv.iter().any(|a| a.starts_with("--model")));
     }
 
     #[test]

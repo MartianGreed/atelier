@@ -12,7 +12,8 @@ use super::timeline::{
     TIME_COL,
 };
 use super::{
-    compute_session_layout, prompt_layout_metrics, Focus, Mode, PromptMode, SessionLayout, State,
+    compute_session_layout, prompt_layout_metrics, Focus, Mode, OverlayKind, PromptMode,
+    SessionLayout, State,
 };
 use crate::config::Config;
 use crate::state::{LogKind, Project, Session};
@@ -157,10 +158,140 @@ pub fn render(
     }
 
     if l.prompt_h > 0 && l.main_w > 0 {
-        let mut prompt = root.child(l.main_x, l.prompt_y, l.main_w, l.prompt_h);
-        return draw_prompt(&mut prompt, skin, state, &l);
+        let cursor = {
+            let mut prompt = root.child(l.main_x, l.prompt_y, l.main_w, l.prompt_h);
+            draw_prompt(&mut prompt, skin, state, &l)
+        };
+        if state
+            .overlay
+            .as_ref()
+            .is_some_and(|o| o.kind == OverlayKind::ModelPicker)
+        {
+            draw_model_picker(root, skin, state, session, &l);
+            // The overlay's query strip owns typing; no composer cursor.
+            return None;
+        }
+        return cursor;
     }
     None
+}
+
+/// The `/model` dropdown, anchored on top of the composer card.
+fn draw_model_picker(
+    root: &mut Pane<'_>,
+    skin: &Skin,
+    state: &mut State,
+    session: &Session,
+    l: &SessionLayout,
+) {
+    let p = &skin.p;
+    let query = match state.overlay.as_ref() {
+        Some(o) => o.query.as_str().to_string(),
+        None => return,
+    };
+    let candidates: Vec<super::ModelOption> =
+        super::filter_model_options(&state.model_options, &query)
+            .into_iter()
+            .cloned()
+            .collect();
+    // Clamp before drawing so the highlight and Enter agree on the row.
+    if let Some(o) = state.overlay.as_mut() {
+        o.selected = o.selected.min(candidates.len().saturating_sub(1) as u32);
+    }
+    let selected = state.overlay.as_ref().map_or(0, |o| o.selected) as usize;
+
+    let w = l.main_w.saturating_sub(8).min(56);
+    let space_above = l.prompt_y.saturating_sub(l.workspace_y);
+    // Top border + query strip + rows + bottom border.
+    let h = (candidates.len().max(1) as u16 + 3).min(space_above);
+    if w < 20 || h < 4 {
+        return;
+    }
+    let x = l.main_x + 4;
+    let y = l.prompt_y - h;
+
+    let mut pane = root.child(x, y, w, h);
+    fill_bg(&mut pane, p.surface);
+    crate::ui::widgets::rounded_border(&mut pane, p.border, p.surface);
+
+    if query.is_empty() {
+        pane.print(
+            &[
+                Span::styled("⌕ ", stb(p.text, p.surface)),
+                Span::styled("Type to filter models…", st(p.label, p.surface)),
+            ],
+            2,
+            1,
+        );
+    } else {
+        pane.print(
+            &[
+                Span::styled("⌕ ", stb(p.text, p.surface)),
+                Span::styled(query.as_str(), st(p.text, p.surface)),
+            ],
+            2,
+            1,
+        );
+    }
+
+    if candidates.is_empty() {
+        pane.print(
+            &[Span::styled(
+                clip_codepoints(
+                    &format!("No models for backend '{}'", session.backend),
+                    w.saturating_sub(4),
+                )
+                .to_string(),
+                st(p.dim, p.surface).add_modifier(Modifier::ITALIC),
+            )],
+            2,
+            2,
+        );
+        return;
+    }
+
+    // Window the list so the highlighted row stays visible in short popups.
+    let visible = (h - 3) as usize;
+    let start = selected.saturating_sub(visible.saturating_sub(1));
+    for (row, i) in (start..candidates.len().min(start + visible)).enumerate() {
+        let m = &candidates[i];
+        let row_y = 2 + row as u16;
+        let is_sel = i == selected;
+        let bg = if is_sel { p.surface_select } else { p.surface };
+        if is_sel {
+            for cx in 1..w.saturating_sub(1) {
+                pane.write_cell(cx, row_y, " ", bg_only(bg));
+            }
+        }
+        let marker = if is_sel { "› " } else { "  " };
+        pane.print(&[Span::styled(marker, st(p.text, bg))], 2, row_y);
+        let mut name_spans = vec![Span::styled(m.label.as_str(), stb(p.text, bg))];
+        // pi ids are `provider/<label>`; repeating them next to the label is
+        // noise (the provider already leads the description).
+        if !m.id.ends_with(m.label.as_str()) {
+            name_spans.push(Span::styled(format!("  {}", m.id), st(p.dim, bg)));
+        }
+        let name_x = pane.print(&name_spans, 4, row_y);
+        // Right edge holds the current-model check; keep the text clear of it.
+        let right_limit = w.saturating_sub(5);
+        if right_limit > name_x + 4 {
+            pane.print(
+                &[Span::styled(
+                    clip_codepoints(&m.description, right_limit - name_x - 2).to_string(),
+                    st(p.label, bg),
+                )],
+                name_x + 2,
+                row_y,
+            );
+        }
+        if super::model_matches(&m.id, &session.model) {
+            pane.print(
+                &[Span::styled(skin.g.check, st(p.live, bg))],
+                w.saturating_sub(3),
+                row_y,
+            );
+        }
+    }
 }
 
 /// Columns the composer's text area gets, given the actions cluster.
@@ -1276,6 +1407,44 @@ mod tests {
     }
 
     #[test]
+    fn the_model_picker_lists_the_backend_models() {
+        let session = session_with(vec![]);
+        let mut state = State::new();
+        state.model_options = super::super::builtin_model_options("claude");
+        state.open_overlay(OverlayKind::ModelPicker);
+        let all = render_lines(180, 48, &mut state, &session, false).join("\n");
+        assert!(all.contains("Claude Fable 5"));
+        assert!(all.contains("Claude Opus 4.8"));
+        assert!(all.contains("Claude Sonnet 5"));
+        assert!(all.contains("Claude Haiku 4.5"));
+        assert!(all.contains("Type to filter models…"));
+
+        // Filtering narrows the rows; a query typo leaves an empty-state row.
+        state.overlay.as_mut().unwrap().query.insert_at_cursor("ha");
+        let all = render_lines(180, 48, &mut state, &session, false).join("\n");
+        assert!(all.contains("Claude Haiku"));
+        assert!(!all.contains("Claude Opus"));
+
+        let mut other = session_with(vec![]);
+        other.backend = "mock".into();
+        state.model_options.clear();
+        state.overlay.as_mut().unwrap().query.clear();
+        let all = render_lines(180, 48, &mut state, &other, false).join("\n");
+        assert!(all.contains("No models for backend 'mock'"));
+    }
+
+    #[test]
+    fn the_model_picker_clamps_a_stale_selection() {
+        let session = session_with(vec![]);
+        let mut state = State::new();
+        state.model_options = super::super::builtin_model_options("claude");
+        state.open_overlay(OverlayKind::ModelPicker);
+        state.overlay.as_mut().unwrap().selected = 99;
+        render_lines(180, 48, &mut state, &session, false);
+        assert_eq!(state.overlay.as_ref().unwrap().selected, 3);
+    }
+
+    #[test]
     fn attachments_render_as_chips() {
         let session = session_with(vec![]);
         let mut state = State::new();
@@ -1335,6 +1504,11 @@ mod tests {
                 for busy in [true, false] {
                     let mut state = State::new();
                     state.prompt.insert_at_cursor("a multi\nline\ndraft");
+                    let _ = render_lines(w, h, &mut state, &session, busy);
+
+                    let mut state = State::new();
+                    state.model_options = super::super::builtin_model_options("claude");
+                    state.open_overlay(OverlayKind::ModelPicker);
                     let _ = render_lines(w, h, &mut state, &session, busy);
                 }
             }

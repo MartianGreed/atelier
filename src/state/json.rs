@@ -107,6 +107,22 @@ impl JsonStore {
         flush(&self.base_dir, &self.inner)
     }
 
+    /// In-place model update. Mutating under the store lock (rather than
+    /// read-modify-`create_session`) cannot lose log entries an agent worker
+    /// appends concurrently.
+    pub fn set_session_model(&self, id: &str, model: &str) -> Result<()> {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(session) = inner.sessions.get_mut(id) else {
+                anyhow::bail!("session not found: {id}");
+            };
+            session.model = model.to_string();
+            session.updated_at_ms = crate::clock::now_ms();
+        }
+        self.touched(id);
+        Ok(())
+    }
+
     /// Remove the placeholder dataset the early builds shipped.
     pub fn cleanup_seed_data(&self) -> Result<()> {
         for id in SEEDED_SESSION_IDS {
@@ -421,6 +437,30 @@ mod tests {
         let sessions = store.list_sessions(Some("~/workspace/atelier")).unwrap();
         assert_eq!(sessions.len(), 2);
         assert!(sessions.iter().all(|s| s.project_id == "~/workspace/atelier"));
+    }
+
+    #[test]
+    fn set_session_model_updates_in_place_and_persists() {
+        let tmp = TempDir::new("set-model");
+        {
+            let store = JsonStore::open(tmp.path()).unwrap();
+            store
+                .create_session(session("t1", "x", 10, SessionStatus::Running))
+                .unwrap();
+            store.set_session_model("t1", "haiku-4.5").unwrap();
+            assert_eq!(
+                store.get_session("t1").unwrap().unwrap().model,
+                "haiku-4.5"
+            );
+            store.flush_now().unwrap();
+
+            assert!(store.set_session_model("nope", "haiku-4.5").is_err());
+        }
+        let reopened = JsonStore::open(tmp.path()).unwrap();
+        assert_eq!(
+            reopened.get_session("t1").unwrap().unwrap().model,
+            "haiku-4.5"
+        );
     }
 
     #[test]

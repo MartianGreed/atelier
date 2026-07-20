@@ -79,6 +79,9 @@ pub struct App {
     codex: Arc<cli::Adapter>,
     opencode: Arc<cli::Adapter>,
     pi: Arc<cli::Adapter>,
+    /// `pi --list-models` output, fetched on first picker open (~0.8s) and
+    /// cached for the rest of the run.
+    pi_models: Option<Vec<session::ModelOption>>,
 }
 
 impl App {
@@ -127,6 +130,7 @@ impl App {
             codex,
             opencode,
             pi,
+            pi_models: None,
         }
     }
 
@@ -639,11 +643,15 @@ fn handle_session_key(app: &mut App, key: &Key) {
         }
         Outcome::DeleteSessionRequested => delete_selected(app),
         Outcome::ClearSessionRequested => clear_selected(app),
-        Outcome::OverlayAttachSelected => {
-            // Candidate gathering for the @/# pickers is not wired up yet.
-            app.ss.close_overlay();
-            app.toast("No matching context");
-        }
+        Outcome::OverlayAttachSelected => match app.ss.overlay.as_ref().map(|o| o.kind) {
+            Some(session::OverlayKind::ModelPicker) => apply_model_selection(app),
+            _ => {
+                // Candidate gathering for the @/# pickers is not wired up yet.
+                app.ss.close_overlay();
+                app.toast("No matching context");
+            }
+        },
+        Outcome::OpenModelPicker => open_model_picker(app),
     }
 }
 
@@ -709,6 +717,64 @@ fn delete_selected(app: &mut App) {
     }
 }
 
+/// Resolve the current backend's model list and open the picker overlay.
+fn open_model_picker(app: &mut App) {
+    let Some(session) = app.current_session() else {
+        return;
+    };
+    app.ss.model_options = match session.backend.as_str() {
+        "pi" => pi_model_options(app),
+        other => session::builtin_model_options(other),
+    };
+    app.ss.open_overlay(session::OverlayKind::ModelPicker);
+}
+
+/// pi's real catalog, via `pi --list-models`; falls back to the built-in
+/// placeholder entry when the CLI can't be asked.
+fn pi_model_options(app: &mut App) -> Vec<session::ModelOption> {
+    if let Some(cached) = &app.pi_models {
+        return cached.clone();
+    }
+    match cli::list_pi_models(&app.cfg.agents.pi.bin) {
+        Ok(models) if !models.is_empty() => {
+            app.pi_models = Some(models.clone());
+            models
+        }
+        Ok(_) => session::builtin_model_options("pi"),
+        Err(e) => {
+            tracing::warn!("pi --list-models failed: {e}");
+            app.toast("Could not list pi models; showing the CLI default");
+            session::builtin_model_options("pi")
+        }
+    }
+}
+
+fn apply_model_selection(app: &mut App) {
+    let Some(session) = app.current_session() else {
+        app.ss.close_overlay();
+        return;
+    };
+    let Some(overlay) = app.ss.overlay.as_ref() else {
+        return;
+    };
+    let candidates =
+        session::filter_model_options(&app.ss.model_options, overlay.query.as_str());
+    let selected = (overlay.selected as usize).min(candidates.len().saturating_sub(1));
+    let choice = candidates.get(selected).map(|m| (*m).clone());
+    app.ss.close_overlay();
+    let Some(model) = choice else {
+        app.toast("No models available for this backend");
+        return;
+    };
+    if session::model_matches(&model.id, &session.model) {
+        app.toast(&format!("Model already {}", model.label));
+        return;
+    }
+    if app.store.set_session_model(&session.id, &model.id).is_ok() {
+        app.toast(&format!("Model set to {}", model.label));
+    }
+}
+
 fn clear_selected(app: &mut App) {
     let Some(selected) = selected_sidebar_session(app) else {
         return;
@@ -741,6 +807,13 @@ fn submit_session_prompt(app: &mut App) {
     let Some(id) = app.current_session_id.clone() else {
         return;
     };
+    // `/model` + Enter (or paste) before the live trigger saw it: open the
+    // picker instead of submitting.
+    if agents::model_command(app.ss.prompt.as_str()) {
+        app.ss.prompt.clear();
+        open_model_picker(app);
+        return;
+    }
     let root = app.project_root();
     let out = submission::take_submission(&mut app.ss, app.store.as_ref(), root.as_deref());
 
@@ -1143,6 +1216,96 @@ mod tests {
         assert!(session.log.is_empty());
         assert_eq!(session.tokens, 0);
         assert_eq!(session.status_text, "");
+    }
+
+    #[test]
+    fn slash_model_opens_the_picker_and_enter_switches_the_model() {
+        let mut f = fixture();
+        f.app
+            .store
+            .create_session(Session {
+                id: "s1".into(),
+                project_id: "scratch".into(),
+                title: "t".into(),
+                model: "opus-4.6".into(),
+                backend: "claude".into(),
+                branch: "main".into(),
+                status: crate::state::SessionStatus::Running,
+                status_text: String::new(),
+                progress: 0.0,
+                started_at_ms: 1,
+                updated_at_ms: 1,
+                tokens: 0,
+                log: vec![],
+            })
+            .unwrap();
+        f.app.current_session_id = Some("s1".into());
+        f.app.route = Route::Session;
+
+        // Typed live: the picker opens on the final char, before any Enter.
+        type_str(&mut f.app, "/model");
+        assert_eq!(
+            f.app.ss.overlay.as_ref().map(|o| o.kind),
+            Some(session::OverlayKind::ModelPicker)
+        );
+        assert!(f.app.ss.prompt.is_empty());
+
+        // The claude catalog was resolved when the picker opened.
+        let ids: Vec<&str> = f.app.ss.model_options.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["fable", "opus", "sonnet", "haiku"]);
+
+        // Down×2 + Enter selects the third claude model.
+        handle_key(&mut f.app, &Key::new(Code::Down, Mods::NONE));
+        handle_key(&mut f.app, &Key::new(Code::Down, Mods::NONE));
+        handle_key(&mut f.app, &Key::new(Code::Enter, Mods::NONE));
+        assert!(f.app.ss.overlay.is_none());
+        let session = f.app.store.get_session("s1").unwrap().unwrap();
+        assert_eq!(session.model, "sonnet");
+        assert!(session.log.is_empty(), "no turn was dispatched");
+    }
+
+    #[test]
+    fn a_pasted_slash_model_submission_opens_the_picker_instead_of_dispatching() {
+        let mut f = fixture();
+        f.app
+            .store
+            .create_session(Session {
+                id: "s1".into(),
+                project_id: "scratch".into(),
+                title: "t".into(),
+                model: "opus-4.6".into(),
+                backend: "claude".into(),
+                branch: "main".into(),
+                status: crate::state::SessionStatus::Running,
+                status_text: String::new(),
+                progress: 0.0,
+                started_at_ms: 1,
+                updated_at_ms: 1,
+                tokens: 0,
+                log: vec![],
+            })
+            .unwrap();
+        f.app.current_session_id = Some("s1".into());
+        f.app.route = Route::Session;
+
+        // Pasted text bypasses the per-keystroke trigger; submission catches it.
+        f.app.ss.prompt.insert_at_cursor("/model");
+        submit_session_prompt(&mut f.app);
+        assert_eq!(
+            f.app.ss.overlay.as_ref().map(|o| o.kind),
+            Some(session::OverlayKind::ModelPicker)
+        );
+        assert!(f.app.ss.prompt.is_empty());
+        let session = f.app.store.get_session("s1").unwrap().unwrap();
+        assert!(session.log.is_empty(), "no turn was dispatched");
+
+        // Enter on the current model is a no-op close: the stored "opus-4.6"
+        // is a legacy spelling of the "opus" entry, so nothing is rewritten.
+        handle_key(&mut f.app, &Key::new(Code::Down, Mods::NONE));
+        handle_key(&mut f.app, &Key::new(Code::Enter, Mods::NONE));
+        assert!(f.app.ss.overlay.is_none());
+        let session = f.app.store.get_session("s1").unwrap().unwrap();
+        assert_eq!(session.model, "opus-4.6");
     }
 
     #[test]
