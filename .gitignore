@@ -17,4 +17,5 @@ Thumbs.db
 # Claud
 .claude-modified-files
 target/
+vendor/
 
