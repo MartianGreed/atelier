@@ -314,7 +314,7 @@ impl TerminalGuard {
         enable_raw_mode()?;
         let mut out = std::io::stdout();
         execute!(out, EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture)?;
-        // Disambiguated keys let us tell Ctrl+Shift+J from Ctrl+J and see
+        // Disambiguated keys let us tell Ctrl+J from Enter and see
         // Shift+Enter — without them the composer loses its newline chord.
         let enhanced_keys = execute!(
             out,

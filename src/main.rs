@@ -44,7 +44,7 @@ KEYS IN THE TUI
   Enter          open first session Esc        back to dashboard
   i              toggle inspector   Shift+Tab  build/plan mode
   /plan <task>   app-level plan     /clear     clear current session
-  Ctrl+Enter     send prompt / launch
+  Enter          send prompt/launch Ctrl+J     newline in prompt
   j / k          scroll timeline    Tab        next form field
   q | Ctrl+C     quit
   All keys are rebindable in ~/.atelier/config.yaml.

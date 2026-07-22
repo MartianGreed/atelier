@@ -20,7 +20,7 @@ Claude Code, Codex, OpenCode, and Pi are all great — and all different. Differ
 │              │  ```                                                       │
 │              ├────────────────────────────────────────────────────────────┤
 │              │  › run the test 20 times to confirm_                       │
-└──────────────┴───────────────────────────── Ctrl+Enter send · ? help ─────┘
+└──────────────┴─────────────────────────────────── Enter send · ? help ────┘
 ```
 
 ## Features
@@ -63,7 +63,7 @@ And launch the studio:
 atelier
 ```
 
-Press `Ctrl+N` for a new session, pick a model with `←`/`→`, type a prompt, and hit `Ctrl+Enter`. Press `?` anytime for help.
+Press `Ctrl+N` for a new session, pick a model with `←`/`→`, type a prompt, and hit `Enter`. Press `?` anytime for help.
 
 ## CLI reference
 
@@ -83,13 +83,14 @@ Defaults shown; every binding is rebindable (see [Configuration](#configuration)
 
 **Dashboard** — `j`/`k` or arrows navigate · `Enter` open · `n` new session
 
-**New session** — `Tab`/`Shift+Tab` move between fields · `←`/`→` cycle model · `Ctrl+Enter` launch · `Esc` cancel
+**New session** — `Tab`/`Shift+Tab` move between fields · `←`/`→` cycle model · `Enter` launch · `Esc` cancel
 
 **Session**
 
 | Key | Action | Key | Action |
 | --- | --- | --- | --- |
-| `i` | insert (type a prompt) | `Ctrl+Enter` | send prompt |
+| `i` | insert (type a prompt) | `Enter` | send prompt |
+| `Ctrl+J` | insert newline in prompt | | |
 | `Shift+Tab` | toggle build/plan mode | `Esc` `Esc` | cancel active request |
 | `Space` | pause agent | `Ctrl+X` | stop agent |
 | `a` | create sub-session | `d` | delete session |

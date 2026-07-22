@@ -375,10 +375,10 @@ fn draw_footer(foot: &mut Pane<'_>, cfg: &Config, skin: &Skin, state: &State, bu
             "[/] search    [j/k] agents    [enter] open    [a] new agent    [c] clear    [d] delete    [i] insert".to_string()
         }
         (Mode::Insert, _, true) => {
-            "[esc] normal    [esc esc] cancel request    [enter] run    [ctrl+u/d] scroll".to_string()
+            "[esc] normal    [esc esc] cancel request    [enter] run    [ctrl+j] newline    [ctrl+u/d] scroll".to_string()
         }
         (Mode::Insert, _, false) => {
-            "[esc] normal    [ctrl+c] normal    [enter] run    [ctrl+u/d] scroll".to_string()
+            "[esc] normal    [ctrl+c] normal    [enter] run    [ctrl+j] newline    [ctrl+u/d] scroll".to_string()
         }
         (Mode::Normal, _, _) => format!(
             "[/] search    [j/k] agents    [i] insert    [enter] open    [{new_session}] new session    [esc] back"
