@@ -169,14 +169,19 @@ pub fn prompt_cursor_visual_position(buf: &TextBuf, wrap_width: u16) -> (u16, u1
 }
 
 /// Ctrl+Shift+J — insert a newline instead of submitting.
+///
+/// Under the kitty protocol's alternate-keys reporting, crossterm folds shift
+/// into the shifted codepoint and clears the modifier, so the chord arrives as
+/// ctrl+`J` *without* shift; legacy encodings keep shift set on `j`.
 pub fn is_prompt_newline_key(key: &Key) -> bool {
-    if key.mods.alt {
+    if key.mods.alt || !key.mods.ctrl {
         return false;
     }
-    if !key.mods.ctrl || !key.mods.shift {
-        return false;
+    match key.code {
+        Code::Char('J') => true,
+        Code::Char('j') => key.mods.shift,
+        _ => false,
     }
-    matches!(key.code, Code::Char('j') | Code::Char('J'))
 }
 
 /// Should this keypress insert text after newline normalization?
@@ -383,13 +388,22 @@ mod tests {
             },
             text: None,
         };
+        // crossterm's kitty parser reports ctrl+shift+j as ctrl+'J', shift
+        // already folded into the uppercase codepoint.
+        let folded = Key {
+            code: Code::Char('J'),
+            mods: Mods::ctrl(),
+            text: None,
+        };
         assert!(is_prompt_newline_key(&lower));
         assert!(is_prompt_newline_key(&upper));
+        assert!(is_prompt_newline_key(&folded));
         assert_eq!(
             prompt_key_text_needs_normalization(&lower).as_deref(),
             Some("\n")
         );
         assert!(!is_prompt_newline_key(&Key::ch('j')));
+        assert!(!is_prompt_newline_key(&Key::new(Code::Char('j'), Mods::ctrl())));
     }
 
     #[test]

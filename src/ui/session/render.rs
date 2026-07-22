@@ -806,9 +806,21 @@ fn draw_entry(
         }
     }
 
+    // Attachment chips sit at the top of the card, then a padding row, then
+    // the text — `height_of` reserves these rows.
+    let attachment_rows = if entry.kind == LogKind::User {
+        super::timeline::measure_attachment_rows(&entry.attachments, body_w)
+    } else {
+        0
+    };
+    if attachment_rows > 0 {
+        draw_timeline_attachment_chips(block, skin, entry, body_x, body_w, body_top, clip_top);
+    }
+    let text_top = body_top + attachment_rows + u16::from(attachment_rows > 0);
+
     let lines = entry_display_lines(entry, body_w);
-    let start = clip_top.saturating_sub(body_top) as usize;
-    let first_row = body_top.saturating_sub(clip_top);
+    let start = clip_top.saturating_sub(text_top) as usize;
+    let first_row = text_top.saturating_sub(clip_top);
     let mut r = first_row;
     for line in lines.iter().skip(start) {
         if r >= block.height() {
@@ -816,6 +828,57 @@ fn draw_entry(
         }
         draw_markdown_line(block, skin, line, body_x, r, body_w, &v);
         r += 1;
+    }
+}
+
+/// The context chips a user entry was submitted with, wrapped exactly as
+/// `measure_attachment_rows` counted them.
+fn draw_timeline_attachment_chips(
+    block: &mut Pane<'_>,
+    skin: &Skin,
+    entry: &TimelineEntry,
+    body_x: u16,
+    body_w: u16,
+    body_top: u16,
+    clip_top: u16,
+) {
+    let p = &skin.p;
+    let mut row: u16 = 0;
+    let mut x: u16 = 0;
+    for a in &entry.attachments {
+        let chip = format!(" {} ", a.label);
+        let chip_w = width(&chip);
+        let needed = if x == 0 { chip_w } else { chip_w + 1 };
+        let chip_x = if x + needed > body_w && x > 0 {
+            row += 1;
+            x = chip_w;
+            0
+        } else {
+            let at = if x == 0 { 0 } else { x + 1 };
+            x += needed;
+            at
+        };
+        let absolute = body_top + row;
+        if absolute < clip_top {
+            continue;
+        }
+        let draw_row = absolute - clip_top;
+        if draw_row >= block.height() {
+            break;
+        }
+        let is_image = a.kind == crate::state::LogAttachmentKind::Image;
+        let bg = if is_image { p.accent_purple } else { p.warn };
+        let fg = if is_image { p.text } else { p.bg };
+        // Keep an overlong chip inside the card instead of painting its border.
+        let avail = body_w.saturating_sub(chip_x);
+        block.print(
+            &[Span::styled(
+                crate::ui::text::truncate_to_width(&chip, avail).to_string(),
+                stb(fg, bg),
+            )],
+            body_x + chip_x,
+            draw_row,
+        );
     }
 }
 
@@ -1458,6 +1521,37 @@ mod tests {
         });
         let all = render_lines(180, 48, &mut state, &session, false).join("\n");
         assert!(all.contains("shot.png"));
+    }
+
+    #[test]
+    fn timeline_user_entries_show_their_attachment_chips() {
+        use crate::state::{LogAttachment, LogAttachmentKind};
+        let session = session_with(vec![LogEntry::new(1, LogKind::User, "explain this file")
+            .with_attachments(vec![LogAttachment {
+                kind: LogAttachmentKind::File,
+                label: "src/lib.rs".into(),
+            }])]);
+        let mut state = State::new();
+        let lines = render_lines(180, 48, &mut state, &session, false);
+
+        // The prompt text also appears in the sidebar and inspector, so anchor
+        // the search to the timeline entry's label row.
+        let entry_row = lines
+            .iter()
+            .position(|l| l.contains("YOU"))
+            .expect("the user entry renders");
+        let chip_row = lines[entry_row..]
+            .iter()
+            .position(|l| l.contains("src/lib.rs"))
+            .expect("the linked file renders as a chip");
+        let text_row = lines[entry_row..]
+            .iter()
+            .position(|l| l.contains("explain this file"))
+            .expect("the message body still renders");
+        assert!(
+            chip_row < text_row,
+            "chips sit above the message text ({chip_row} vs {text_row})"
+        );
     }
 
     #[test]

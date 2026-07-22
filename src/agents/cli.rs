@@ -723,12 +723,17 @@ fn emit_structured_line(
 ) {
     if line.starts_with('{') {
         match parse_stream_json(mode, line) {
-            Ok(Some(event)) if !event.text.is_empty() => {
-                append_agent_line(sp, session_id, event.kind, &event.text, &event.meta);
+            // Recognized: emit every event it carried (an `assistant` message
+            // can hold several tool calls); recognized-but-empty lines are
+            // deliberately swallowed.
+            Ok(events) => {
+                for event in events {
+                    if !event.text.is_empty() {
+                        append_agent_line(sp, session_id, event.kind, &event.text, &event.meta);
+                    }
+                }
                 return;
             }
-            // A recognized-but-empty event is deliberately swallowed.
-            Ok(_) => return,
             // Unparseable: fall through and show the raw line.
             Err(_) => {}
         }
@@ -1218,6 +1223,16 @@ sleep 60"#,
             "raw envelopes leaked: {agent_text:?}"
         );
         assert!(!agent_text.contains("message_start"));
+        // Any tool call in the capture must render with its arguments — a
+        // bare tool name means the inputless `content_block_start` leaked
+        // through instead of the detailed `assistant` event.
+        for e in s.log.iter().filter(|e| e.kind == LogKind::Tool) {
+            assert!(
+                e.content.contains(" — "),
+                "bare tool line: {:?}",
+                e.content
+            );
+        }
         assert_eq!(s.log.last().unwrap().content, "Turn complete.");
     }
 

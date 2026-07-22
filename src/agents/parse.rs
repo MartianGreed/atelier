@@ -1,12 +1,14 @@
 //! Stream-JSON parsers for the agent CLIs.
 //!
-//! Each backend speaks a different NDJSON dialect. A line either produces one
-//! [`StreamEvent`], is deliberately dropped (`Ok(None)`), or fails to parse
-//! (`Err`) — in which case the caller emits the raw line as agent text.
+//! Each backend speaks a different NDJSON dialect. A line either produces
+//! [`StreamEvent`]s, is deliberately dropped (an empty `Vec`), or fails to
+//! parse (`Err`) — in which case the caller emits the raw line as agent text.
 //!
 //! The *dropped* set matters as much as the parsed one: Claude emits both
 //! incremental `content_block_delta`s and a final full `assistant` message, so
-//! dropping the latter is what stops every reply appearing twice.
+//! dropping the latter's text is what stops every reply appearing twice. Its
+//! `tool_use` blocks are kept, though — they are the only place the CLI
+//! reports a tool call's complete input.
 
 use serde_json::Value;
 
@@ -55,13 +57,13 @@ pub enum StructuredMode {
     Generic,
 }
 
-pub fn parse_stream_json(mode: StructuredMode, line: &str) -> Result<Option<StreamEvent>, ParseError> {
+pub fn parse_stream_json(mode: StructuredMode, line: &str) -> Result<Vec<StreamEvent>, ParseError> {
     let value: Value = serde_json::from_str(line).map_err(|_| ParseError::NotAnObject)?;
     let root = value.as_object().ok_or(ParseError::NotAnObject)?;
     match mode {
         StructuredMode::Claude => parse_claude(&value, root),
-        StructuredMode::Codex => parse_codex(&value, root),
-        StructuredMode::Generic => parse_generic(&value, root),
+        StructuredMode::Codex => Ok(parse_codex(&value, root)?.into_iter().collect()),
+        StructuredMode::Generic => Ok(parse_generic(&value, root)?.into_iter().collect()),
         StructuredMode::None => Err(ParseError::NoType),
     }
 }
@@ -78,7 +80,7 @@ fn type_of(root: &Object) -> Result<&str, ParseError> {
 
 // ─── Claude ───────────────────────────────────────────────────────────────
 
-fn parse_claude(value: &Value, root: &Object) -> Result<Option<StreamEvent>, ParseError> {
+fn parse_claude(value: &Value, root: &Object) -> Result<Vec<StreamEvent>, ParseError> {
     let ty = type_of(root)?;
 
     // Modern claude CLIs (2.x) wrap every raw API event in an envelope:
@@ -86,10 +88,10 @@ fn parse_claude(value: &Value, root: &Object) -> Result<Option<StreamEvent>, Par
     // event; without this the whole stream renders as nothing.
     if ty == "stream_event" {
         let Some(event) = root.get("event") else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let Some(inner) = event.as_object() else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         return parse_claude(event, inner);
     }
@@ -97,65 +99,97 @@ fn parse_claude(value: &Value, root: &Object) -> Result<Option<StreamEvent>, Par
     // Incremental text. `thinking_delta` and `input_json_delta` are dropped.
     if ty == "content_block_delta" {
         let Some(delta) = root.get("delta").and_then(Value::as_object) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         if delta.get("type").and_then(Value::as_str) != Some("text_delta") {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         return Ok(match delta.get("text").and_then(Value::as_str) {
             Some(t) if !t.is_empty() => {
-                Some(StreamEvent::new(LogKind::Agent, t, INLINE_STREAM_META))
+                vec![StreamEvent::new(LogKind::Agent, t, INLINE_STREAM_META)]
             }
-            _ => None,
+            _ => Vec::new(),
         });
     }
 
     if ty == "thinking" || ty == "reasoning" {
         let text = extract_text(value).unwrap_or_default();
         return Ok(if text.is_empty() {
-            None
+            Vec::new()
         } else {
-            Some(StreamEvent::new(LogKind::Reasoning, text, ty))
+            vec![StreamEvent::new(LogKind::Reasoning, text, ty)]
         });
     }
 
     if ty == "content_block_start" {
         let Some(block) = root.get("content_block") else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-            return Ok(make_tool_event(block, "tool_use"));
+            // Modern CLIs open tool blocks with an empty `input` and stream
+            // the real arguments as `input_json_delta`s; the complete call is
+            // reported by the later `assistant` event, so an inputless start
+            // is dropped instead of rendering as a bare tool name.
+            if tool_input_is_empty(block) {
+                return Ok(Vec::new());
+            }
+            return Ok(make_tool_event(block, "tool_use").into_iter().collect());
         }
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     if ty.starts_with("tool_") || ty == "tool_use" || ty == "tool_result" {
-        return Ok(make_tool_event(value, ty));
+        return Ok(make_tool_event(value, ty).into_iter().collect());
     }
 
-    // Envelope and lifecycle events. Dropping `assistant`/`message*` is what
-    // prevents streamed deltas being duplicated by the final full message;
-    // dropping `result` is why token usage is currently lost.
+    // The full message duplicates the streamed text deltas, so its text is
+    // dropped — but its `tool_use` blocks are the only place the CLI reports
+    // complete tool input, so those become tool entries.
+    if matches!(ty, "assistant" | "message") {
+        return Ok(message_tool_events(root));
+    }
+
+    // Envelope and lifecycle events; dropping `result` is why token usage is
+    // currently lost.
     if matches!(
         ty,
-        "assistant"
-            | "message"
-            | "message_start"
-            | "message_stop"
-            | "content_block_stop"
-            | "result"
-            | "system"
-            | "init"
+        "message_start" | "message_stop" | "content_block_stop" | "result" | "system" | "init"
     ) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     let text = extract_text(value).unwrap_or_default();
     Ok(if text.is_empty() {
-        None
+        Vec::new()
     } else {
-        Some(StreamEvent::new(LogKind::Agent, text, ty))
+        vec![StreamEvent::new(LogKind::Agent, text, ty)]
     })
+}
+
+/// Tool summaries for every `tool_use` block of a full `assistant` message.
+fn message_tool_events(root: &Object) -> Vec<StreamEvent> {
+    let Some(blocks) = root
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .filter_map(|b| make_tool_event(b, "tool_use"))
+        .collect()
+}
+
+/// Is a `tool_use` block's `input` still empty (missing, `null`, `{}`, `""`)?
+fn tool_input_is_empty(block: &Value) -> bool {
+    match block.get("input") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(map)) => map.is_empty(),
+        Some(Value::String(s)) => trim_ascii_ws(s).is_empty(),
+        Some(_) => false,
+    }
 }
 
 // ─── Codex ────────────────────────────────────────────────────────────────
@@ -448,14 +482,23 @@ fn extract_text(value: &Value) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn claude(line: &str) -> Option<StreamEvent> {
+    fn claude_all(line: &str) -> Vec<StreamEvent> {
         parse_stream_json(StructuredMode::Claude, line).unwrap()
     }
+    fn claude(line: &str) -> Option<StreamEvent> {
+        claude_all(line).into_iter().next()
+    }
     fn codex(line: &str) -> Option<StreamEvent> {
-        parse_stream_json(StructuredMode::Codex, line).unwrap()
+        parse_stream_json(StructuredMode::Codex, line)
+            .unwrap()
+            .into_iter()
+            .next()
     }
     fn generic(line: &str) -> Option<StreamEvent> {
-        parse_stream_json(StructuredMode::Generic, line).unwrap()
+        parse_stream_json(StructuredMode::Generic, line)
+            .unwrap()
+            .into_iter()
+            .next()
     }
 
     #[test]
@@ -527,6 +570,34 @@ mod tests {
         assert_eq!(e.kind, LogKind::Tool);
         assert_eq!(e.text, "Read — src/main.zig");
         assert_eq!(e.meta, "tool_use");
+    }
+
+    #[test]
+    fn claude_inputless_tool_start_waits_for_the_full_message() {
+        // Modern CLIs open tool blocks with `input: {}` and stream the real
+        // arguments as `input_json_delta`s, so the start alone must not render
+        // as a bare tool name — the `assistant` event carries the details.
+        for line in [
+            r#"{"type":"content_block_start","content_block":{"type":"tool_use","name":"Bash","input":{}}}"#,
+            r#"{"type":"content_block_start","content_block":{"type":"tool_use","name":"Bash"}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Bash","input":{}}}}"#,
+        ] {
+            assert!(claude(line).is_none(), "should drop {line}");
+        }
+    }
+
+    #[test]
+    fn claude_assistant_message_reports_tool_calls_with_full_input() {
+        let events = claude_all(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"On it."},{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}},{"type":"tool_use","name":"Read","input":{"file_path":"src/main.rs"}}]}}"#,
+        );
+        // The text block is dropped (it duplicates the streamed deltas); both
+        // tool calls surface with their arguments.
+        let texts: Vec<&str> = events.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["Bash — cargo test", "Read — src/main.rs"]);
+        assert!(events
+            .iter()
+            .all(|e| e.kind == LogKind::Tool && e.meta == "tool_use"));
     }
 
     #[test]
