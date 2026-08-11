@@ -101,6 +101,20 @@ pub fn trim_ascii_ws_end(text: &str) -> &str {
     text.trim_end_matches([' ', '\t', '\r', '\n'])
 }
 
+/// Humanize a token count: `999`, `12k`, `1.2M`.
+///
+/// Shared by the dashboard's stat card and the session header so a count reads
+/// the same on both screens.
+pub fn tokens_format(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{}k", n / 1000)
+    } else {
+        n.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

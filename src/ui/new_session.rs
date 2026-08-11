@@ -13,61 +13,44 @@ use crate::ui::textbuf::TextBuf;
 use crate::ui::widgets::{fill_bg, hline, rounded_border, text_input_owns_key};
 use crate::ui::{bg_only, st, stb};
 
-pub struct Model {
+pub struct Agent {
+    /// Also the backend name, and the model id a session starts on when the
+    /// configured default model doesn't belong to this agent.
     pub id: &'static str,
     pub label: &'static str,
-    pub backend: &'static str,
+    /// The shape of the command a turn runs, sans the model and resume flags.
+    pub command: &'static str,
     pub description: &'static str,
 }
 
-/// Order matters: this is the picker order and `selected_model` indexes it.
+/// Order matters: this is the picker order and `selected_agent` indexes it.
 ///
-/// The claude ids are the CLI's tier aliases ("an alias for the latest model,
-/// e.g. 'fable', 'opus', or 'sonnet'" per `claude --help`), so they keep
-/// resolving to the newest version of each tier; the labels name the current
-/// versions.
-pub const MODELS: [Model; 7] = [
-    Model {
-        id: "fable",
-        label: "Claude Fable 5",
-        backend: "claude",
-        description: "Mythos-tier reasoning above Opus for the hardest work.",
+/// This screen picks the *agent* only; the model is a per-session choice made
+/// later from that agent's catalog with `/model`.
+pub const AGENTS: [Agent; 4] = [
+    Agent {
+        id: "claude",
+        label: "Claude Code",
+        command: "claude --print",
+        description: "Anthropic's agent",
     },
-    Model {
-        id: "opus",
-        label: "Claude Opus 4.8",
-        backend: "claude",
-        description: "Deep reasoning for complex rewrites and architecture.",
-    },
-    Model {
-        id: "sonnet",
-        label: "Claude Sonnet 5",
-        backend: "claude",
-        description: "Balanced speed and quality for most coding tasks.",
-    },
-    Model {
-        id: "haiku",
-        label: "Claude Haiku 4.5",
-        backend: "claude",
-        description: "Fast and affordable for small tasks and refactors.",
-    },
-    Model {
+    Agent {
         id: "codex",
         label: "Codex",
-        backend: "codex",
-        description: "OpenAI Codex CLI via `codex exec`.",
+        command: "codex exec",
+        description: "OpenAI's agent",
     },
-    Model {
+    Agent {
         id: "opencode",
         label: "OpenCode",
-        backend: "opencode",
-        description: "OpenCode CLI via `opencode run`.",
+        command: "opencode run",
+        description: "Open-source agent",
     },
-    Model {
+    Agent {
         id: "pi",
         label: "Pi",
-        backend: "pi",
-        description: "Pi coding agent via `pi --print`.",
+        command: "pi --print",
+        description: "Pi coding agent",
     },
 ];
 
@@ -75,7 +58,7 @@ pub const MODELS: [Model; 7] = [
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Block {
     Project,
-    Model,
+    Agent,
     Task,
 }
 
@@ -89,7 +72,13 @@ pub enum SubmitOutcome {
 #[derive(Debug)]
 pub struct State {
     pub focused: Block,
-    pub selected_model: u8,
+    pub selected_agent: u8,
+    /// The model a submitted session starts on — from `defaults.model`, or
+    /// inherited when prefilling from a session — together with the agent it
+    /// belongs to. It applies only while that agent is the one picked; models
+    /// are not portable between backends.
+    pub model: String,
+    pub model_agent: u8,
     pub project: TextBuf,
     pub task: TextBuf,
 }
@@ -104,21 +93,29 @@ impl State {
     pub fn new() -> Self {
         Self {
             focused: Block::Project,
-            selected_model: 0,
+            selected_agent: 0,
+            model: String::new(),
+            model_agent: 0,
             project: TextBuf::new(),
             task: TextBuf::new(),
         }
     }
 
+    /// Clears the form fields. The model pair survives: it is config state, not
+    /// something the user typed here.
     pub fn reset(&mut self) {
         self.project.clear();
         self.task.clear();
         self.focused = Block::Project;
-        self.selected_model = 0;
+        self.selected_agent = 0;
     }
 
     pub fn apply_defaults(&mut self, cfg: &Config) {
-        self.selected_model = default_model_index(&cfg.agents.default, &cfg.defaults.model);
+        self.selected_agent = default_agent_index(&cfg.agents.default);
+        self.model = cfg.defaults.model.clone();
+        // An id we don't recognize is assumed to be a custom one for the
+        // configured default agent, which is the only agent it can be for.
+        self.model_agent = catalog_agent_index(&cfg.defaults.model).unwrap_or(self.selected_agent);
     }
 
     pub fn reset_with_defaults(&mut self, cfg: &Config) {
@@ -126,56 +123,58 @@ impl State {
         self.apply_defaults(cfg);
     }
 
-    /// Seed the form from an existing session, then focus the task field.
+    /// Seed the form from an existing session, then focus the task field. The
+    /// sub-session inherits both the agent and the model it was spawned from.
     pub fn prefill_from_session(&mut self, session: &Session) {
         self.project.clear();
         self.task.clear();
         self.project.insert_at_cursor(&session.project_id);
 
-        self.selected_model = 0;
-        let matches = crate::ui::session::model_matches;
-        for (i, m) in MODELS.iter().enumerate() {
-            if matches(m.id, &session.model) {
-                self.selected_model = i as u8;
-                break;
+        match agent_index(&session.backend) {
+            // The model is only meaningful next to the backend that produced
+            // it, so an unrecognized backend carries neither.
+            Some(i) => {
+                self.selected_agent = i;
+                self.model = session.model.clone();
+                self.model_agent = i;
             }
-        }
-        // Only fall back to a backend match when the model id didn't resolve.
-        if !matches(MODELS[self.selected_model as usize].id, &session.model) {
-            for (i, m) in MODELS.iter().enumerate() {
-                if m.backend == session.backend {
-                    self.selected_model = i as u8;
-                    break;
-                }
+            None => {
+                self.selected_agent = 0;
+                self.model.clear();
             }
         }
         self.focused = Block::Task;
     }
+
+    /// The model id the submitted session starts on. The carried model applies
+    /// only to its own agent; otherwise the agent id stands in, which every
+    /// backend's argv builder reads as "the CLI's own default".
+    fn initial_model(&self) -> String {
+        let agent = AGENTS[self.selected_agent as usize].id;
+        if self.model_agent == self.selected_agent && !self.model.is_empty() {
+            self.model.clone()
+        } else {
+            agent.to_string()
+        }
+    }
 }
 
-/// Prefer a model whose backend is the configured default agent; only then
-/// fall back to matching the configured default model id.
-pub fn default_model_index(default_agent: &str, default_model: &str) -> u8 {
-    let mut first_backend_match: Option<u8> = None;
-    for (i, m) in MODELS.iter().enumerate() {
-        if m.backend == default_agent {
-            if m.id == default_model {
-                return i as u8;
-            }
-            if first_backend_match.is_none() {
-                first_backend_match = Some(i as u8);
-            }
-        }
-    }
-    if let Some(i) = first_backend_match {
-        return i;
-    }
-    for (i, m) in MODELS.iter().enumerate() {
-        if m.id == default_model {
-            return i as u8;
-        }
-    }
-    0
+fn agent_index(id: &str) -> Option<u8> {
+    AGENTS.iter().position(|a| a.id == id).map(|i| i as u8)
+}
+
+/// The agent named by `agents.default`, or the first one when it names none.
+pub fn default_agent_index(default_agent: &str) -> u8 {
+    agent_index(default_agent).unwrap_or(0)
+}
+
+/// The agent whose built-in catalog lists `model`, if any.
+fn catalog_agent_index(model: &str) -> Option<u8> {
+    let backend = crate::ui::session::MODELS
+        .iter()
+        .find(|m| crate::ui::session::model_matches(m.id, model))?
+        .backend;
+    agent_index(backend)
 }
 
 /// Does this screen claim the key before global shortcuts get a look?
@@ -192,7 +191,7 @@ pub fn owns_key_before_global(state: &State, key: &Key) -> bool {
     match state.focused {
         Block::Project | Block::Task => text_input_owns_key(key),
         // The picker owns only its own navigation keys.
-        Block::Model => {
+        Block::Agent => {
             key.is(Code::Right) || key.is(Code::Left) || key.is(Code::Char('l')) || key.is(Code::Char('h'))
         }
     }
@@ -210,15 +209,15 @@ pub fn handle_key(state: &mut State, key: &Key) -> SubmitOutcome {
     if key.is_shift_tab() {
         state.focused = match state.focused {
             Block::Project => Block::Task,
-            Block::Model => Block::Project,
-            Block::Task => Block::Model,
+            Block::Agent => Block::Project,
+            Block::Task => Block::Agent,
         };
         return SubmitOutcome::None;
     }
     if key.is(Code::Tab) {
         state.focused = match state.focused {
-            Block::Project => Block::Model,
-            Block::Model => Block::Task,
+            Block::Project => Block::Agent,
+            Block::Agent => Block::Task,
             Block::Task => Block::Project,
         };
         return SubmitOutcome::None;
@@ -231,12 +230,12 @@ pub fn handle_key(state: &mut State, key: &Key) -> SubmitOutcome {
         Block::Task => {
             state.task.handle_key(key);
         }
-        Block::Model => {
-            let n = MODELS.len() as u8;
+        Block::Agent => {
+            let n = AGENTS.len() as u8;
             if key.is(Code::Right) || key.is(Code::Char('l')) {
-                state.selected_model = (state.selected_model + 1) % n;
+                state.selected_agent = (state.selected_agent + 1) % n;
             } else if key.is(Code::Left) || key.is(Code::Char('h')) {
-                state.selected_model = (state.selected_model + n - 1) % n;
+                state.selected_agent = (state.selected_agent + n - 1) % n;
             }
         }
     }
@@ -247,7 +246,7 @@ pub fn handle_paste(state: &mut State, text: &str) {
     match state.focused {
         Block::Project => state.project.insert_at_cursor(text),
         Block::Task => state.task.insert_at_cursor(text),
-        Block::Model => {}
+        Block::Agent => {}
     }
 }
 
@@ -275,13 +274,13 @@ pub fn build_submission_at(state: &mut State, now: i64) -> BuildSubmission {
     };
     let trimmed_task = trim_ascii_ws(&task_text);
 
-    let m = &MODELS[state.selected_model as usize];
+    let agent = AGENTS[state.selected_agent as usize].id;
     let session = Session {
         id: format!("s-{:x}", now as u64),
         project_id: project_id.to_string(),
         title: format!("{project_id} — new session"),
-        model: m.id.to_string(),
-        backend: m.backend.to_string(),
+        model: state.initial_model(),
+        backend: agent.to_string(),
         branch: "main".to_string(),
         status: SessionStatus::Running,
         status_text: if trimmed_task.is_empty() {
@@ -293,6 +292,8 @@ pub fn build_submission_at(state: &mut State, now: i64) -> BuildSubmission {
         started_at_ms: now,
         updated_at_ms: now,
         tokens: 0,
+        // Learned from the backend's own stream on the first turn.
+        backend_session_id: String::new(),
         log: Vec::new(),
     };
     BuildSubmission {
@@ -411,7 +412,7 @@ fn draw_form(body: &mut Pane<'_>, skin: &Skin, s: &State) {
     y += 1;
     body.print(
         &[Span::styled(
-            "Pick a project, choose a model, and describe what you need done.",
+            "Pick a project, choose an agent, and describe what you need done.",
             st(p.muted, p.bg),
         )],
         form_x,
@@ -441,11 +442,11 @@ fn draw_form(body: &mut Pane<'_>, skin: &Skin, s: &State) {
         y,
         "02",
         "Agent",
-        "default from config",
-        s.focused == Block::Model,
+        "model is per-session, via /model",
+        s.focused == Block::Agent,
     );
-    draw_model_cards(body, skin, form_x, form_w, y, s);
-    y += model_cards_height() + 1;
+    draw_agent_cards(body, skin, form_x, form_w, y, s);
+    y += AGENT_CARD_H + 1;
 
     y = draw_block(
         body,
@@ -579,38 +580,31 @@ pub fn cursor_col(buf: &TextBuf) -> u16 {
     width(buf.before())
 }
 
-fn model_cards_height() -> u16 {
-    let card_h: u16 = 5;
-    let row_gap: u16 = 1;
-    let cols: u16 = 3;
-    let rows = (MODELS.len() as u16).div_ceil(cols);
-    rows * card_h + (rows - 1) * row_gap
-}
+/// The agents fit on one row, so the block is a single card tall.
+const AGENT_CARD_H: u16 = 5;
+/// Columns between adjacent cards.
+const AGENT_CARD_GAP: u16 = 2;
 
-fn draw_model_cards(body: &mut Pane<'_>, skin: &Skin, x: u16, w: u16, y: u16, s: &State) {
-    let h: u16 = 5;
-    if y + h > body.height() {
+fn draw_agent_cards(body: &mut Pane<'_>, skin: &Skin, x: u16, w: u16, y: u16, s: &State) {
+    if y + AGENT_CARD_H > body.height() {
         return;
     }
     let p = &skin.p;
-    let cols: u16 = 3;
-    let card_w = if w >= 3 * 12 + 2 * 2 {
-        (w - 4) / 3
-    } else {
-        w / 3
-    };
+    let cols = AGENTS.len() as u16;
+    let gaps = (cols - 1) * AGENT_CARD_GAP;
+    let card_w = w.saturating_sub(gaps) / cols;
+    if card_w == 0 {
+        return;
+    }
 
-    for (i, m) in MODELS.iter().enumerate() {
+    for (i, a) in AGENTS.iter().enumerate() {
         let i = i as u16;
-        let col = i % cols;
-        let row = i / cols;
-        let cx = x + col * (card_w + 2);
-        let cy = y + row * 6;
-        if cx + card_w > body.width() || cy + 5 > body.height() {
+        let cx = x + i * (card_w + AGENT_CARD_GAP);
+        if cx + card_w > body.width() {
             continue;
         }
-        let selected = s.selected_model == i as u8;
-        let focused_sel = selected && s.focused == Block::Model;
+        let selected = s.selected_agent == i as u8;
+        let focused_sel = selected && s.focused == Block::Agent;
         let fill = if selected { p.surface_select } else { p.surface };
         let border_fg = if focused_sel {
             p.text
@@ -620,15 +614,29 @@ fn draw_model_cards(body: &mut Pane<'_>, skin: &Skin, x: u16, w: u16, y: u16, s:
             p.border
         };
 
-        let mut card = body.child(cx, cy, card_w, 5);
+        let mut card = body.child(cx, y, card_w, AGENT_CARD_H);
         fill_bg(&mut card, fill);
         rounded_border(&mut card, border_fg, fill);
-        card.print(&[Span::styled(m.label, stb(p.text, fill))], 2, 1);
-        card.print(&[Span::styled(m.backend, st(p.dim, fill))], 2, 2);
-        let desc_w = card.width().saturating_sub(4);
+        let label_w = card.width().saturating_sub(4);
         card.print(
             &[Span::styled(
-                clip_codepoints(m.description, desc_w),
+                clip_codepoints(a.label, label_w),
+                stb(p.text, fill),
+            )],
+            2,
+            1,
+        );
+        card.print(
+            &[Span::styled(
+                clip_codepoints(a.description, label_w),
+                st(p.dim, fill),
+            )],
+            2,
+            2,
+        );
+        card.print(
+            &[Span::styled(
+                clip_codepoints(a.command, label_w),
                 st(p.label, fill),
             )],
             2,
@@ -655,30 +663,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn default_agent_selects_matching_model() {
-        let cfg = cfg_with("pi", "opus");
-        let mut s = State::new();
-        s.apply_defaults(&cfg);
-        assert_eq!(MODELS[s.selected_model as usize].backend, "pi");
-    }
-
-    #[test]
-    fn default_agent_and_model_together_pick_the_exact_entry() {
-        let cfg = cfg_with("claude", "sonnet");
-        let mut s = State::new();
-        s.apply_defaults(&cfg);
-        assert_eq!(MODELS[s.selected_model as usize].id, "sonnet");
-    }
-
-    #[test]
-    fn prefill_from_session_copies_project_and_model_then_focuses_task() {
-        let session = Session {
+    fn session_with(backend: &str, model: &str) -> Session {
+        Session {
             id: "s1".into(),
             project_id: "dojo".into(),
             title: "t".into(),
-            model: "sonnet-4.6".into(),
-            backend: "claude".into(),
+            model: model.into(),
+            backend: backend.into(),
             branch: "main".into(),
             status: SessionStatus::Running,
             status_text: String::new(),
@@ -686,15 +677,89 @@ mod tests {
             started_at_ms: 0,
             updated_at_ms: 0,
             tokens: 0,
+            backend_session_id: String::new(),
             log: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn the_default_agent_is_preselected() {
+        let cfg = cfg_with("pi", "opus");
         let mut s = State::new();
-        s.prefill_from_session(&session);
+        s.apply_defaults(&cfg);
+        assert_eq!(AGENTS[s.selected_agent as usize].id, "pi");
+    }
+
+    #[test]
+    fn an_unknown_default_agent_falls_back_to_the_first() {
+        let cfg = cfg_with("nope", "opus");
+        let mut s = State::new();
+        s.apply_defaults(&cfg);
+        assert_eq!(s.selected_agent, 0);
+    }
+
+    #[test]
+    fn the_default_model_applies_only_to_its_own_agent() {
+        let cfg = cfg_with("claude", "sonnet");
+        let mut s = State::new();
+        s.apply_defaults(&cfg);
+        assert_eq!(s.initial_model(), "sonnet");
+
+        // Switching to another agent drops it: codex has no "sonnet". The
+        // agent's own id is the placeholder that means "the CLI's default".
+        s.selected_agent = default_agent_index("codex");
+        assert_eq!(s.initial_model(), "codex");
+    }
+
+    #[test]
+    fn a_default_model_for_another_agent_is_not_applied() {
+        // `defaults.model` naming a claude tier while the default agent is pi
+        // must not reach pi's CLI as its model.
+        let cfg = cfg_with("pi", "opus");
+        let mut s = State::new();
+        s.apply_defaults(&cfg);
+        assert_eq!(s.initial_model(), "pi");
+    }
+
+    #[test]
+    fn an_unrecognized_default_model_belongs_to_the_default_agent() {
+        let cfg = cfg_with("claude", "claude-custom-1");
+        let mut s = State::new();
+        s.apply_defaults(&cfg);
+        assert_eq!(s.initial_model(), "claude-custom-1");
+    }
+
+    #[test]
+    fn prefill_from_session_copies_project_and_agent_then_focuses_task() {
+        let mut s = State::new();
+        s.prefill_from_session(&session_with("claude", "sonnet-4.6"));
         assert_eq!(s.project.as_str(), "dojo");
-        // The legacy "sonnet-4.6" id resolves onto today's "sonnet" entry.
-        assert_eq!(MODELS[s.selected_model as usize].id, "sonnet");
+        assert_eq!(AGENTS[s.selected_agent as usize].id, "claude");
+        // A sub-session keeps the model it was spawned from.
+        assert_eq!(s.initial_model(), "sonnet-4.6");
         assert_eq!(s.focused, Block::Task);
         assert!(s.task.is_empty());
+    }
+
+    #[test]
+    fn a_prefilled_model_survives_only_while_its_agent_is_picked() {
+        // pi's ids come from its own runtime catalog, so they must be carried
+        // verbatim rather than validated against the built-in list.
+        let mut s = State::new();
+        s.prefill_from_session(&session_with("pi", "anthropic/claude-fable-5"));
+        assert_eq!(s.initial_model(), "anthropic/claude-fable-5");
+
+        s.selected_agent = default_agent_index("opencode");
+        assert_eq!(s.initial_model(), "opencode");
+    }
+
+    #[test]
+    fn prefilling_from_an_unknown_backend_falls_back_to_the_first_agent() {
+        let mut s = State::new();
+        s.prefill_from_session(&session_with("mock", "m"));
+        assert_eq!(s.selected_agent, 0);
+        // "m" belonged to the mock backend; it must not reach claude's argv.
+        assert_eq!(s.initial_model(), "claude");
     }
 
     #[test]
@@ -722,9 +787,9 @@ mod tests {
     }
 
     #[test]
-    fn model_picker_owns_only_its_navigation_keys() {
+    fn agent_picker_owns_only_its_navigation_keys() {
         let mut s = State::new();
-        s.focused = Block::Model;
+        s.focused = Block::Agent;
         assert!(owns_key_before_global(&s, &Key::new(Code::Right, Mods::NONE)));
         assert!(owns_key_before_global(&s, &Key::ch('h')));
         assert!(!owns_key_before_global(&s, &Key::ch('q')));
@@ -736,7 +801,7 @@ mod tests {
         let tab = Key::new(Code::Tab, Mods::NONE);
         let shift_tab = Key::new(Code::BackTab, Mods::NONE);
         handle_key(&mut s, &tab);
-        assert_eq!(s.focused, Block::Model);
+        assert_eq!(s.focused, Block::Agent);
         handle_key(&mut s, &tab);
         assert_eq!(s.focused, Block::Task);
         handle_key(&mut s, &tab);
@@ -744,19 +809,19 @@ mod tests {
         handle_key(&mut s, &shift_tab);
         assert_eq!(s.focused, Block::Task);
         handle_key(&mut s, &shift_tab);
-        assert_eq!(s.focused, Block::Model);
+        assert_eq!(s.focused, Block::Agent);
     }
 
     #[test]
-    fn model_picker_wraps_in_both_directions() {
-        let last = (MODELS.len() - 1) as u8;
+    fn agent_picker_wraps_in_both_directions() {
+        let last = (AGENTS.len() - 1) as u8;
         let mut s = State::new();
-        s.focused = Block::Model;
-        s.selected_model = last;
+        s.focused = Block::Agent;
+        s.selected_agent = last;
         handle_key(&mut s, &Key::new(Code::Right, Mods::NONE));
-        assert_eq!(s.selected_model, 0);
+        assert_eq!(s.selected_agent, 0);
         handle_key(&mut s, &Key::new(Code::Left, Mods::NONE));
-        assert_eq!(s.selected_model, last);
+        assert_eq!(s.selected_agent, last);
     }
 
     #[test]
@@ -765,12 +830,13 @@ mod tests {
         type_str(&mut s, "dojo");
         s.focused = Block::Task;
         type_str(&mut s, "  explain this project  ");
-        s.selected_model = 2;
+        s.selected_agent = default_agent_index("opencode");
 
         let out = build_submission_at(&mut s, 0x1938a2c4f01);
         assert_eq!(out.session.project_id, "dojo");
-        assert_eq!(out.session.model, "sonnet");
-        assert_eq!(out.session.backend, "claude");
+        // No model was chosen, so the backend's own default stands in.
+        assert_eq!(out.session.model, "opencode");
+        assert_eq!(out.session.backend, "opencode");
         assert_eq!(out.session.status_text, "starting up…");
         assert_eq!(out.session.title, "dojo — new session");
         assert_eq!(out.session.branch, "main");
@@ -832,7 +898,7 @@ mod tests {
         handle_paste(&mut s, "~/code/x");
         assert_eq!(s.project.as_str(), "~/code/x");
 
-        s.focused = Block::Model;
+        s.focused = Block::Agent;
         handle_paste(&mut s, "ignored");
         assert_eq!(s.project.as_str(), "~/code/x");
         assert!(s.task.is_empty());
@@ -923,11 +989,15 @@ mod render_tests {
     }
 
     #[test]
-    fn all_six_models_are_offered() {
+    fn every_agent_is_offered_and_no_model_is() {
         let lines = render_lines(120, 40, &State::new());
         let all = lines.join("\n");
-        for m in MODELS.iter() {
-            assert!(all.contains(m.label), "missing model card {}", m.label);
+        for a in AGENTS.iter() {
+            assert!(all.contains(a.label), "missing agent card {}", a.label);
+        }
+        // The model belongs to the session screen's `/model` picker now.
+        for m in crate::ui::session::MODELS.iter().filter(|m| m.backend == "claude") {
+            assert!(!all.contains(m.label), "model card {} leaked in", m.label);
         }
     }
 

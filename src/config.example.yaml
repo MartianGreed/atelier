@@ -58,8 +58,8 @@ keymap:
   new_session:
     next_block: "tab"
     prev_block: "shift+tab"
-    cycle_model: "right"
-    cycle_model_back: "left"
+    cycle_agent: "right"
+    cycle_agent_back: "left"
     submit: "ctrl+enter"
     cancel: "esc"
   session:

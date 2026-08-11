@@ -127,6 +127,20 @@ pub struct Session {
     pub started_at_ms: i64,
     pub updated_at_ms: i64,
     pub tokens: u64,
+    /// The backend's own id for this conversation, replayed on the next turn so
+    /// the agent continues rather than starting cold. Empty until the first
+    /// turn reports one, and cleared by `/clear` so a cleared session also
+    /// clears the agent's memory of it.
+    ///
+    /// Appended after the Zig-era fields rather than beside `backend` so every
+    /// pre-existing field keeps its position, and skipped when empty so files
+    /// for sessions that never resumed stay byte-identical.
+    #[serde(
+        default,
+        deserialize_with = "flex::string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub backend_session_id: String,
     #[serde(default)]
     pub log: Vec<LogEntry>,
 }
@@ -268,6 +282,7 @@ mod tests {
             started_at_ms: started,
             updated_at_ms: started,
             tokens: 0,
+            backend_session_id: String::new(),
             log: Vec::new(),
         }
     }
@@ -362,6 +377,35 @@ mod tests {
         assert!(text.starts_with("{\n  \"id\": \"t1\","), "{text}");
         assert!(text.contains("\"status\": \"running\""));
         assert!(text.contains("\"log\": []"));
+        // A session that never resumed adds no key, so its file is unchanged
+        // from what an older build would have written.
+        assert!(!text.contains("backend_session_id"), "{text}");
+    }
+
+    #[test]
+    fn a_recorded_backend_session_id_round_trips() {
+        let mut s = session("t1", "dojo", 1, SessionStatus::Running);
+        s.backend_session_id = "019ff05e-8a82".into();
+        let text = serde_json::to_string_pretty(&s).unwrap();
+        // Appended after `tokens`, so every Zig-era field keeps its position.
+        let tokens_at = text.find("\"tokens\"").unwrap();
+        let id_at = text.find("\"backend_session_id\"").unwrap();
+        let log_at = text.find("\"log\"").unwrap();
+        assert!(tokens_at < id_at && id_at < log_at, "{text}");
+
+        let back: Session = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.backend_session_id, "019ff05e-8a82");
+    }
+
+    #[test]
+    fn legacy_sessions_without_a_backend_session_id_still_parse() {
+        // A missing key on a field without `#[serde(default)]` fails the whole
+        // document, and json.rs drops unreadable session files silently — so
+        // this is the guard against every pre-upgrade session vanishing.
+        let raw = r#"{"id":"t1","project_id":"dojo","title":"t","model":"opus","backend":"claude","branch":"main","status":"running","status_text":"","progress":0.0,"started_at_ms":1,"updated_at_ms":1,"tokens":0}"#;
+        let s: Session = serde_json::from_str(raw).unwrap();
+        assert_eq!(s.backend_session_id, "");
+        assert!(s.log.is_empty());
     }
 
     #[test]

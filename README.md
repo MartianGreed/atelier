@@ -2,7 +2,7 @@
 
 **A studio for coding agents.**
 
-Claude Code, Codex, OpenCode, and Pi are all great — and all different. Different subcommands, different flags, different output formats, different ways to pick a model. atelier puts them behind one terminal dashboard: create a session, pick a model, send a prompt, and watch the response stream in — with the same keybindings, the same plan mode, and the same session history no matter which agent is doing the work.
+Claude Code, Codex, OpenCode, and Pi are all great — and all different. Different subcommands, different flags, different output formats, different ways to pick a model. atelier puts them behind one terminal dashboard: create a session, pick an agent, send a prompt, and watch the response stream in — with the same keybindings, the same plan mode, and the same session history no matter which agent is doing the work.
 
 <!-- TODO: replace with a real screenshot or demo GIF -->
 ```
@@ -29,7 +29,7 @@ Claude Code, Codex, OpenCode, and Pi are all great — and all different. Differ
 - **Sessions that persist.** Every session is a JSON file in `~/.atelier/sessions/`, appended live as the agent streams. Create sub-sessions (`a`), delete (`d`), clear (`c` or `/clear`), and jump between sessions in a searchable, alphabetically sorted sidebar.
 - **Streaming markdown timeline.** Agent output renders as formatted markdown as it arrives, with a composer that supports attachments and an inspector pane (`I`) for the raw details.
 - **Plan mode.** Toggle with `Shift+Tab` or type `/plan <task>` — atelier prepends a backend-agnostic planning prompt so any agent produces a decision-complete plan before touching code, in a comparable format across backends.
-- **Switch models mid-session.** `/model` changes the model without losing the session. The picker ships with Claude Fable 5 (`fable`), Claude Opus 4.8 (`opus`), Claude Sonnet 5 (`sonnet`), Claude Haiku 4.5 (`haiku`), plus `codex`, `opencode`, and `pi` (Pi's model list is fetched live from `pi --list-models`).
+- **Agent up front, model in-session.** The new-session form picks the agent — `claude`, `codex`, `opencode` or `pi` — and each session starts on that CLI's own default model. `/model` changes it without losing the session; the picker ships with Claude Fable 5 (`fable`), Claude Opus 4.8 (`opus`), Claude Sonnet 5 (`sonnet`), Claude Haiku 4.5 (`haiku`), plus `codex`, `opencode`, and `pi` (Pi's model list is fetched live from `pi --list-models`).
 - **Cancellation that actually cancels.** `Esc` twice to cancel, `Ctrl+X` to stop, `Space` to pause. atelier signals the agent's entire process group and escalates to SIGKILL if needed — no orphaned Node processes left burning tokens.
 - **Everything is rebindable.** All keybindings live in a YAML config, scoped per screen.
 
@@ -63,7 +63,7 @@ And launch the studio:
 atelier
 ```
 
-Press `Ctrl+N` for a new session, pick a model with `←`/`→`, type a prompt, and hit `Enter`. Press `?` anytime for help.
+Press `Ctrl+N` for a new session, pick an agent with `←`/`→`, type a prompt, and hit `Enter`. Press `?` anytime for help.
 
 ## CLI reference
 
@@ -83,7 +83,7 @@ Defaults shown; every binding is rebindable (see [Configuration](#configuration)
 
 **Dashboard** — `j`/`k` or arrows navigate · `Enter` open · `n` new session
 
-**New session** — `Tab`/`Shift+Tab` move between fields · `←`/`→` cycle model · `Enter` launch · `Esc` cancel
+**New session** — `Tab`/`Shift+Tab` move between fields · `←`/`→` cycle agent · `Enter` launch · `Esc` cancel
 
 **Session**
 
@@ -96,7 +96,17 @@ Defaults shown; every binding is rebindable (see [Configuration](#configuration)
 | `a` | create sub-session | `d` | delete session |
 | `c` | clear session | `/` | search sessions |
 | `j`/`k` | next/prev session | `I` | toggle inspector |
-| `p` / `t` / `s` | focus prompt / timeline / sidebar | `Ctrl+D`/`Ctrl+U` | scroll timeline |
+| `Ctrl+H` | toggle the project/agent sidebar | `p` / `t` / `s` | focus prompt / timeline / sidebar |
+| `Ctrl+D`/`Ctrl+U` | scroll timeline | | |
+
+`Ctrl+H` opens the sidebar and drops you straight into it in normal mode, so
+`j`/`k` and `Enter` pick an agent right away; pressing it again hides the pane
+and returns focus to the composer. It works while typing.
+
+> `Ctrl+H` is indistinguishable from `Backspace` unless the terminal speaks the
+> kitty keyboard protocol (Ghostty, Kitty, WezTerm, recent iTerm2 — atelier
+> negotiates it at startup and warns if it cannot). On terminals without it,
+> rebind `toggle_sidebar` to something else.
 
 **Slash commands** (typed in the composer): `/plan <task>` · `/model` · `/clear`
 
@@ -106,7 +116,8 @@ atelier copies its default config to `~/.atelier/config.yaml` on first run. Anyt
 
 ```yaml
 defaults:
-  model: opus            # tier alias (fable/opus/sonnet/haiku) or any picker id
+  model: opus            # model a new session starts on, when it belongs to
+                         # the agent picked for it; else that agent's default
   project_dir: ~/code    # where the new-session form starts browsing
   user:
     display_name: ""     # dashboard greeting; blank → $USER capitalized

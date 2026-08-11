@@ -250,6 +250,10 @@ impl App {
             .context("session not found")?;
         session.log.clear();
         session.tokens = 0;
+        // Drop the backend's conversation too. Clearing only atelier's view
+        // would leave the agent still remembering every prior turn, so the
+        // next prompt would answer from a transcript the user just erased.
+        session.backend_session_id.clear();
         session.status_text.clear();
         session.progress = 0.0;
         session.updated_at_ms = now_ms();
@@ -1172,6 +1176,7 @@ mod tests {
                 started_at_ms: 1,
                 updated_at_ms: 1,
                 tokens: 0,
+                backend_session_id: String::new(),
                 log: vec![],
             })
             .unwrap();
@@ -1199,6 +1204,7 @@ mod tests {
                 started_at_ms: 1,
                 updated_at_ms: 1,
                 tokens: 123,
+                backend_session_id: "sess-abc".into(),
                 log: vec![
                     crate::state::LogEntry::new(1, LogKind::User, "hello"),
                     crate::state::LogEntry::new(2, LogKind::Complete, "Turn complete.")
@@ -1216,6 +1222,9 @@ mod tests {
         assert!(session.log.is_empty());
         assert_eq!(session.tokens, 0);
         assert_eq!(session.status_text, "");
+        // The agent's own conversation goes too: keeping it would answer the
+        // next prompt from a transcript the user just erased.
+        assert_eq!(session.backend_session_id, "");
     }
 
     #[test]
@@ -1236,6 +1245,7 @@ mod tests {
                 started_at_ms: 1,
                 updated_at_ms: 1,
                 tokens: 0,
+                backend_session_id: String::new(),
                 log: vec![],
             })
             .unwrap();
@@ -1282,6 +1292,7 @@ mod tests {
                 started_at_ms: 1,
                 updated_at_ms: 1,
                 tokens: 0,
+                backend_session_id: String::new(),
                 log: vec![],
             })
             .unwrap();
@@ -1343,6 +1354,7 @@ mod tests {
                     started_at_ms: 1,
                     updated_at_ms: 1,
                     tokens: 9,
+                    backend_session_id: String::new(),
                     log,
                 })
                 .unwrap();

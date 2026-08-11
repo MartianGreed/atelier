@@ -2,7 +2,10 @@
 # User keys override defaults; anything omitted keeps the built-in value.
 
 defaults:
-  # A claude tier alias (fable/opus/sonnet/haiku) or any id from MODELS.
+  # The model a new session starts on, when it belongs to the agent picked for
+  # that session: a claude tier alias (fable/opus/sonnet/haiku), or an id from
+  # another agent's catalog. Otherwise the agent's own CLI default is used.
+  # Change a running session's model with /model.
   model: opus
   project_dir: ~/code
   user:
@@ -59,8 +62,8 @@ keymap:
   new_session:
     next_block: "tab"
     prev_block: "shift+tab"
-    cycle_model: "right"
-    cycle_model_back: "left"
+    cycle_agent: "right"
+    cycle_agent_back: "left"
     submit: "ctrl+enter"
     cancel: "esc"
   session:
@@ -73,6 +76,9 @@ keymap:
     next_session: ["j", "down"]
     prev_session: ["k", "up"]
     toggle_inspector: "I"
+    # Needs the kitty keyboard protocol to be distinguishable from backspace;
+    # rebind if your terminal does not negotiate it.
+    toggle_sidebar: "ctrl+h"
     focus_prompt: "p"
     focus_timeline: "t"
     focus_sidebar: "s"

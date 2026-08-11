@@ -10,7 +10,7 @@ use crate::config::{Action, Config, Scope};
 use crate::state::{Project, ProjectStatus, Session, SessionStatus};
 use crate::theme::Skin;
 use crate::ui::pane::Pane;
-use crate::ui::text::{clip_codepoints, width, width_of_all};
+use crate::ui::text::{clip_codepoints, tokens_format, width, width_of_all};
 use crate::ui::widgets::{fill_bg, hline, rounded_border};
 use crate::ui::{bg_only, st, stb};
 
@@ -142,16 +142,6 @@ pub fn plural_s(n: u32) -> &'static str {
         ""
     } else {
         "s"
-    }
-}
-
-pub fn tokens_format(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{}k", n / 1000)
-    } else {
-        n.to_string()
     }
 }
 
@@ -987,6 +977,7 @@ pub(crate) mod testkit {
                 started_at_ms: now - 12 * 60_000,
                 updated_at_ms: now - 60_000,
                 tokens: 12_480,
+                backend_session_id: String::new(),
                 log: Vec::new(),
             }
         };
@@ -1238,6 +1229,7 @@ mod tests {
             started_at_ms: 0,
             updated_at_ms: 0,
             tokens: 0,
+            backend_session_id: String::new(),
             log: Vec::new(),
         };
         let sessions = vec![

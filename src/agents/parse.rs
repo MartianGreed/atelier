@@ -1,14 +1,34 @@
 //! Stream-JSON parsers for the agent CLIs.
 //!
-//! Each backend speaks a different NDJSON dialect. A line either produces
-//! [`StreamEvent`]s, is deliberately dropped (an empty `Vec`), or fails to
-//! parse (`Err`) — in which case the caller emits the raw line as agent text.
+//! Each backend speaks a different NDJSON dialect. A line either produces an
+//! [`Outcome`], is deliberately dropped (an empty `Outcome`), or fails to parse
+//! (`Err`) — in which case the caller emits the raw line as agent text.
 //!
 //! The *dropped* set matters as much as the parsed one: Claude emits both
 //! incremental `content_block_delta`s and a final full `assistant` message, so
 //! dropping the latter's text is what stops every reply appearing twice. Its
 //! `tool_use` blocks are kept, though — they are the only place the CLI
 //! reports a tool call's complete input.
+//!
+//! # Chain of responsibility
+//!
+//! Each dialect is a chain of [`LineHandler`]s. A handler either declines the
+//! line (`None`, pass to the next link) or claims it — and a claim can be an
+//! empty [`Outcome`], which is how "recognized, deliberately dropped" is
+//! spelled. The last link in every chain is total: it either produces a
+//! fallback event or reports why the line was unusable, so a line that no
+//! handler wants still ends as `Err` and reaches the user as raw text.
+//!
+//! Handler order is behavior, not style. Moving a link past one that claims a
+//! superset of its lines silently disables it.
+//!
+//! # Facts
+//!
+//! Besides display events, a line can carry [`TurnFact`]s — the backend's own
+//! session id and its token usage. Session ids are harvested *ambiently*
+//! (see [`ambient_session_id`]) rather than by a chain link, because opencode
+//! and claude stamp the id on every line, including lines whose text a handler
+//! must still claim.
 
 use serde_json::Value;
 
@@ -57,18 +77,193 @@ pub enum StructuredMode {
     Generic,
 }
 
-pub fn parse_stream_json(mode: StructuredMode, line: &str) -> Result<Vec<StreamEvent>, ParseError> {
-    let value: Value = serde_json::from_str(line).map_err(|_| ParseError::NotAnObject)?;
-    let root = value.as_object().ok_or(ParseError::NotAnObject)?;
-    match mode {
-        StructuredMode::Claude => parse_claude(&value, root),
-        StructuredMode::Codex => Ok(parse_codex(&value, root)?.into_iter().collect()),
-        StructuredMode::Generic => Ok(parse_generic(&value, root)?.into_iter().collect()),
-        StructuredMode::None => Err(ParseError::NoType),
+/// A non-textual fact a line carries about the turn.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TurnFact {
+    /// The backend's own id for this conversation, replayed on the next turn
+    /// to continue it.
+    SessionId(String),
+    /// `cumulative` means the backend reports a running total for the whole
+    /// conversation rather than this turn; it selects max-vs-add in the store.
+    /// Every backend measured so far reports per-turn, so this is `false`.
+    Usage { tokens: u64, cumulative: bool },
+}
+
+/// What a handler produces when it claims a line. Empty means "recognized,
+/// deliberately dropped".
+#[derive(Default, PartialEq, Eq, Debug)]
+pub struct Outcome {
+    pub events: Vec<StreamEvent>,
+    pub facts: Vec<TurnFact>,
+}
+
+impl Outcome {
+    fn dropped() -> Self {
+        Self::default()
+    }
+
+    fn event(e: StreamEvent) -> Self {
+        Self {
+            events: vec![e],
+            facts: Vec::new(),
+        }
+    }
+
+    fn maybe_event(e: Option<StreamEvent>) -> Self {
+        Self {
+            events: e.into_iter().collect(),
+            facts: Vec::new(),
+        }
+    }
+
+    fn events(events: Vec<StreamEvent>) -> Self {
+        Self {
+            events,
+            facts: Vec::new(),
+        }
+    }
+
+    fn fact(f: TurnFact) -> Self {
+        Self {
+            events: Vec::new(),
+            facts: vec![f],
+        }
     }
 }
 
 type Object = serde_json::Map<String, Value>;
+
+/// One line, pre-resolved for the chain.
+pub struct LineCtx<'a> {
+    /// The object the chain is reading — the inner event after an envelope
+    /// unwrap, not necessarily the whole line.
+    node: &'a Value,
+    obj: &'a Object,
+    /// `None` when `type` is absent *or* not a string; `ty_malformed`
+    /// distinguishes the two so terminal handlers can report `NoType` vs
+    /// `BadType` exactly as the hand-rolled parsers did.
+    ty: Option<&'a str>,
+    ty_malformed: bool,
+}
+
+impl<'a> LineCtx<'a> {
+    fn new(node: &'a Value) -> Option<Self> {
+        let obj = node.as_object()?;
+        let raw = obj.get("type");
+        Some(Self {
+            node,
+            obj,
+            ty: raw.and_then(Value::as_str),
+            ty_malformed: matches!(raw, Some(v) if !v.is_string()),
+        })
+    }
+
+    fn is(&self, ty: &str) -> bool {
+        self.ty == Some(ty)
+    }
+
+    fn is_any(&self, types: &[&str]) -> bool {
+        self.ty.is_some_and(|t| types.contains(&t))
+    }
+
+    /// The error a terminal handler reports for a line it cannot type.
+    fn type_error(&self) -> ParseError {
+        if self.ty_malformed {
+            ParseError::BadType
+        } else {
+            ParseError::NoType
+        }
+    }
+}
+
+/// `None` declines the line; `Some` claims it, successfully or not.
+type Claim = Option<Result<Outcome, ParseError>>;
+
+trait LineHandler: Sync {
+    fn handle(&self, ctx: &LineCtx) -> Claim;
+}
+
+/// Walk a chain until a link claims the line. Reaching the end means every
+/// link declined, which only happens if a chain's terminal link is not total.
+fn run_chain(chain: &[&dyn LineHandler], ctx: &LineCtx) -> Result<Outcome, ParseError> {
+    chain
+        .iter()
+        .find_map(|h| h.handle(ctx))
+        .unwrap_or_else(|| Err(ctx.type_error()))
+}
+
+fn chain_for(mode: StructuredMode) -> Option<&'static [&'static dyn LineHandler]> {
+    Some(match mode {
+        StructuredMode::Claude => CLAUDE_CHAIN,
+        StructuredMode::Codex => CODEX_CHAIN,
+        StructuredMode::Generic => GENERIC_CHAIN,
+        StructuredMode::None => return None,
+    })
+}
+
+/// Display events only. The historical entry point; keeps every existing
+/// caller and test working unchanged.
+pub fn parse_stream_json(mode: StructuredMode, line: &str) -> Result<Vec<StreamEvent>, ParseError> {
+    parse_stream_json_with_facts(mode, line).map(|o| o.events)
+}
+
+/// Display events plus the session id and usage the line carried.
+pub fn parse_stream_json_with_facts(
+    mode: StructuredMode,
+    line: &str,
+) -> Result<Outcome, ParseError> {
+    let value: Value = serde_json::from_str(line).map_err(|_| ParseError::NotAnObject)?;
+    let ctx = LineCtx::new(&value).ok_or(ParseError::NotAnObject)?;
+    let chain = chain_for(mode).ok_or(ParseError::NoType)?;
+
+    let mut outcome = run_chain(chain, &ctx)?;
+    // Harvested outside the chain: claude and opencode stamp the id on every
+    // line, including ones a handler must claim for their text.
+    if let Some(id) = ambient_session_id(mode, &ctx) {
+        outcome.facts.push(TurnFact::SessionId(id));
+    }
+    Ok(outcome)
+}
+
+/// The backend's conversation id, wherever this dialect puts it.
+///
+/// Verified against real captures: claude stamps `session_id` on every line,
+/// codex reports `thread_id` once on `thread.started`, opencode stamps
+/// `sessionID` on every line, and pi announces `id` on its opening
+/// `{"type":"session"}` line.
+fn ambient_session_id(mode: StructuredMode, ctx: &LineCtx) -> Option<String> {
+    let key = match mode {
+        StructuredMode::Claude => "session_id",
+        StructuredMode::Codex => "thread_id",
+        StructuredMode::Generic => {
+            if ctx.is("session") {
+                "id"
+            } else {
+                "sessionID"
+            }
+        }
+        StructuredMode::None => return None,
+    };
+    let id = ctx.obj.get(key)?.as_str()?;
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Sum the named counters, skipping any the backend omits.
+fn sum_tokens(usage: &Value, keys: &[&str]) -> u64 {
+    keys.iter()
+        .filter_map(|k| usage.get(*k).and_then(Value::as_u64))
+        .sum()
+}
+
+fn usage_fact(tokens: u64) -> Outcome {
+    if tokens == 0 {
+        return Outcome::dropped();
+    }
+    Outcome::fact(TurnFact::Usage {
+        tokens,
+        cumulative: false,
+    })
+}
 
 fn type_of(root: &Object) -> Result<&str, ParseError> {
     match root.get("type") {
@@ -80,90 +275,178 @@ fn type_of(root: &Object) -> Result<&str, ParseError> {
 
 // ─── Claude ───────────────────────────────────────────────────────────────
 
-fn parse_claude(value: &Value, root: &Object) -> Result<Vec<StreamEvent>, ParseError> {
-    let ty = type_of(root)?;
+static CLAUDE_CHAIN: &[&dyn LineHandler] = &[
+    &EnvelopeUnwrap,
+    &TextDelta,
+    &Thinking,
+    &ToolBlockStart,
+    &ToolEvent,
+    &AssistantToolUse,
+    &ClaudeUsage,
+    &LifecycleDrop,
+    &FallbackText,
+];
 
-    // Modern claude CLIs (2.x) wrap every raw API event in an envelope:
-    // `{"type":"stream_event","event":{...}}`. Unwrap and parse the inner
-    // event; without this the whole stream renders as nothing.
-    if ty == "stream_event" {
-        let Some(event) = root.get("event") else {
-            return Ok(Vec::new());
+/// Modern claude CLIs (2.x) wrap every raw API event in an envelope:
+/// `{"type":"stream_event","event":{...}}`. Unwrap and re-enter the chain on
+/// the inner event; without this the whole stream renders as nothing.
+struct EnvelopeUnwrap;
+impl LineHandler for EnvelopeUnwrap {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        if !ctx.is("stream_event") {
+            return None;
+        }
+        let Some(event) = ctx.obj.get("event") else {
+            return Some(Ok(Outcome::dropped()));
         };
-        let Some(inner) = event.as_object() else {
-            return Ok(Vec::new());
+        let Some(inner) = LineCtx::new(event) else {
+            return Some(Ok(Outcome::dropped()));
         };
-        return parse_claude(event, inner);
+        Some(run_chain(CLAUDE_CHAIN, &inner))
     }
+}
 
-    // Incremental text. `thinking_delta` and `input_json_delta` are dropped.
-    if ty == "content_block_delta" {
-        let Some(delta) = root.get("delta").and_then(Value::as_object) else {
-            return Ok(Vec::new());
+/// Incremental text. `thinking_delta` and `input_json_delta` are dropped.
+struct TextDelta;
+impl LineHandler for TextDelta {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        if !ctx.is("content_block_delta") {
+            return None;
+        }
+        let Some(delta) = ctx.obj.get("delta").and_then(Value::as_object) else {
+            return Some(Ok(Outcome::dropped()));
         };
         if delta.get("type").and_then(Value::as_str) != Some("text_delta") {
-            return Ok(Vec::new());
+            return Some(Ok(Outcome::dropped()));
         }
-        return Ok(match delta.get("text").and_then(Value::as_str) {
+        Some(Ok(match delta.get("text").and_then(Value::as_str) {
             Some(t) if !t.is_empty() => {
-                vec![StreamEvent::new(LogKind::Agent, t, INLINE_STREAM_META)]
+                Outcome::event(StreamEvent::new(LogKind::Agent, t, INLINE_STREAM_META))
             }
-            _ => Vec::new(),
-        });
+            _ => Outcome::dropped(),
+        }))
     }
+}
 
-    if ty == "thinking" || ty == "reasoning" {
-        let text = extract_text(value).unwrap_or_default();
-        return Ok(if text.is_empty() {
-            Vec::new()
-        } else {
-            vec![StreamEvent::new(LogKind::Reasoning, text, ty)]
-        });
-    }
-
-    if ty == "content_block_start" {
-        let Some(block) = root.get("content_block") else {
-            return Ok(Vec::new());
-        };
-        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-            // Modern CLIs open tool blocks with an empty `input` and stream
-            // the real arguments as `input_json_delta`s; the complete call is
-            // reported by the later `assistant` event, so an inputless start
-            // is dropped instead of rendering as a bare tool name.
-            if tool_input_is_empty(block) {
-                return Ok(Vec::new());
-            }
-            return Ok(make_tool_event(block, "tool_use").into_iter().collect());
+struct Thinking;
+impl LineHandler for Thinking {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        let ty = ctx.ty?;
+        if !matches!(ty, "thinking" | "reasoning") {
+            return None;
         }
-        return Ok(Vec::new());
+        let text = extract_text(ctx.node).unwrap_or_default();
+        Some(Ok(if text.is_empty() {
+            Outcome::dropped()
+        } else {
+            Outcome::event(StreamEvent::new(LogKind::Reasoning, text, ty))
+        }))
     }
+}
 
-    if ty.starts_with("tool_") || ty == "tool_use" || ty == "tool_result" {
-        return Ok(make_tool_event(value, ty).into_iter().collect());
+struct ToolBlockStart;
+impl LineHandler for ToolBlockStart {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        if !ctx.is("content_block_start") {
+            return None;
+        }
+        let Some(block) = ctx.obj.get("content_block") else {
+            return Some(Ok(Outcome::dropped()));
+        };
+        if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+            return Some(Ok(Outcome::dropped()));
+        }
+        // Modern CLIs open tool blocks with an empty `input` and stream the
+        // real arguments as `input_json_delta`s; the complete call is reported
+        // by the later `assistant` event, so an inputless start is dropped
+        // instead of rendering as a bare tool name.
+        if tool_input_is_empty(block) {
+            return Some(Ok(Outcome::dropped()));
+        }
+        Some(Ok(Outcome::maybe_event(make_tool_event(block, "tool_use"))))
     }
+}
 
-    // The full message duplicates the streamed text deltas, so its text is
-    // dropped — but its `tool_use` blocks are the only place the CLI reports
-    // complete tool input, so those become tool entries.
-    if matches!(ty, "assistant" | "message") {
-        return Ok(message_tool_events(root));
+struct ToolEvent;
+impl LineHandler for ToolEvent {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        let ty = ctx.ty?;
+        if !(ty.starts_with("tool_") || ty == "tool_use" || ty == "tool_result") {
+            return None;
+        }
+        Some(Ok(Outcome::maybe_event(make_tool_event(ctx.node, ty))))
     }
+}
 
-    // Envelope and lifecycle events; dropping `result` is why token usage is
-    // currently lost.
-    if matches!(
-        ty,
-        "message_start" | "message_stop" | "content_block_stop" | "result" | "system" | "init"
-    ) {
-        return Ok(Vec::new());
+/// The full message duplicates the streamed text deltas, so its text is
+/// dropped — but its `tool_use` blocks are the only place the CLI reports
+/// complete tool input, so those become tool entries.
+struct AssistantToolUse;
+impl LineHandler for AssistantToolUse {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        if !ctx.is_any(&["assistant", "message"]) {
+            return None;
+        }
+        Some(Ok(Outcome::events(message_tool_events(ctx.obj))))
     }
+}
 
-    let text = extract_text(value).unwrap_or_default();
-    Ok(if text.is_empty() {
-        Vec::new()
-    } else {
-        vec![StreamEvent::new(LogKind::Agent, text, ty)]
-    })
+/// The terminal `result` line. Its text is a duplicate summary, so it stays
+/// dropped; what it uniquely carries is the turn's token usage.
+///
+/// Claude's four counters are disjoint — cache reads are *not* included in
+/// `input_tokens` — so they sum.
+struct ClaudeUsage;
+impl LineHandler for ClaudeUsage {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        if !ctx.is("result") {
+            return None;
+        }
+        let Some(usage) = ctx.obj.get("usage") else {
+            return Some(Ok(Outcome::dropped()));
+        };
+        Some(Ok(usage_fact(sum_tokens(
+            usage,
+            &[
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+                "output_tokens",
+            ],
+        ))))
+    }
+}
+
+/// Envelope and lifecycle events, kept out of the timeline.
+struct LifecycleDrop;
+impl LineHandler for LifecycleDrop {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        ctx.is_any(&[
+            "message_start",
+            "message_stop",
+            "content_block_stop",
+            "system",
+            "init",
+        ])
+        .then(|| Ok(Outcome::dropped()))
+    }
+}
+
+/// Terminal link: anything still unclaimed becomes agent text, or reports why
+/// it could not be typed.
+struct FallbackText;
+impl LineHandler for FallbackText {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        let Some(ty) = ctx.ty else {
+            return Some(Err(ctx.type_error()));
+        };
+        let text = extract_text(ctx.node).unwrap_or_default();
+        Some(Ok(if text.is_empty() {
+            Outcome::dropped()
+        } else {
+            Outcome::event(StreamEvent::new(LogKind::Agent, text, ty))
+        }))
+    }
 }
 
 /// Tool summaries for every `tool_use` block of a full `assistant` message.
@@ -194,34 +477,83 @@ fn tool_input_is_empty(block: &Value) -> bool {
 
 // ─── Codex ────────────────────────────────────────────────────────────────
 
-fn parse_codex(value: &Value, root: &Object) -> Result<Option<StreamEvent>, ParseError> {
-    // Dialect A: JSON-RPC style notifications.
-    if let Some(method) = root.get("method") {
-        let method = method.as_str().ok_or(ParseError::BadType)?;
-        return Ok(parse_codex_method(method, root.get("params")));
-    }
+/// Codex speaks three dialects at once, so the chain is ordered by dialect:
+/// JSON-RPC notifications, then `{msg:{…}}`, then a bare `type`.
+static CODEX_CHAIN: &[&dyn LineHandler] = &[
+    &JsonRpcDelta,
+    &MsgEnvelope,
+    &CodexUsage,
+    &CodexBareType,
+];
 
-    // Dialect B: `{ msg: { type, ... } }`.
-    if let Some(msg) = root.get("msg") {
-        let msg_obj = msg.as_object().ok_or(ParseError::BadType)?;
-        return parse_codex_msg(msg, msg_obj);
+/// Dialect A: JSON-RPC style notifications.
+struct JsonRpcDelta;
+impl LineHandler for JsonRpcDelta {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        let method = ctx.obj.get("method")?;
+        let Some(method) = method.as_str() else {
+            return Some(Err(ParseError::BadType));
+        };
+        Some(Ok(Outcome::maybe_event(parse_codex_method(
+            method,
+            ctx.obj.get("params"),
+        ))))
     }
+}
 
-    // Dialect C: a bare `type`.
-    if let Some(ty) = root.get("type") {
-        let ty = ty.as_str().ok_or(ParseError::BadType)?;
-        if ty == "TurnComplete" {
-            return Ok(None);
+/// Dialect B: `{ msg: { type, ... } }`.
+struct MsgEnvelope;
+impl LineHandler for MsgEnvelope {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        let msg = ctx.obj.get("msg")?;
+        let Some(msg_obj) = msg.as_object() else {
+            return Some(Err(ParseError::BadType));
+        };
+        Some(parse_codex_msg(msg, msg_obj).map(Outcome::maybe_event))
+    }
+}
+
+/// `turn.completed` carries the turn's usage and no text.
+///
+/// Unlike claude, codex's `cached_input_tokens` is a *subset* of
+/// `input_tokens`, so only input and output sum — adding the cache counters
+/// would double-count.
+struct CodexUsage;
+impl LineHandler for CodexUsage {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        if !ctx.is("turn.completed") {
+            return None;
         }
-        let text = extract_text(value).unwrap_or_default();
-        return Ok(if text.is_empty() {
-            None
-        } else {
-            Some(StreamEvent::new(LogKind::Agent, text, ty))
-        });
+        let Some(usage) = ctx.obj.get("usage") else {
+            return Some(Ok(Outcome::dropped()));
+        };
+        Some(Ok(usage_fact(sum_tokens(
+            usage,
+            &["input_tokens", "output_tokens"],
+        ))))
     }
+}
 
-    Err(ParseError::NoType)
+/// Dialect C, terminal: a bare `type`.
+struct CodexBareType;
+impl LineHandler for CodexBareType {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        if !ctx.obj.contains_key("type") {
+            return Some(Err(ParseError::NoType));
+        }
+        let Some(ty) = ctx.ty else {
+            return Some(Err(ParseError::BadType));
+        };
+        if ty == "TurnComplete" {
+            return Some(Ok(Outcome::dropped()));
+        }
+        let text = extract_text(ctx.node).unwrap_or_default();
+        Some(Ok(if text.is_empty() {
+            Outcome::dropped()
+        } else {
+            Outcome::event(StreamEvent::new(LogKind::Agent, text, ty))
+        }))
+    }
 }
 
 fn parse_codex_method(method: &str, params: Option<&Value>) -> Option<StreamEvent> {
@@ -260,38 +592,87 @@ fn parse_codex_msg(msg: &Value, msg_obj: &Object) -> Result<Option<StreamEvent>,
 
 // ─── Generic (opencode, pi) ───────────────────────────────────────────────
 
-fn parse_generic(value: &Value, root: &Object) -> Result<Option<StreamEvent>, ParseError> {
-    let ty = type_of(root)?;
+/// opencode and pi.
+///
+/// `GenericUsage` must precede `TerminalDrop`: pi reports usage on `turn_end`,
+/// which is in the terminal set, so behind the drop the fact would be lost.
+static GENERIC_CHAIN: &[&dyn LineHandler] = &[&GenericUsage, &TerminalDrop, &GenericText];
 
-    if matches!(ty, "result" | "end" | "turn_end" | "agent_end") {
-        return Ok(None);
+/// pi reports the same usage three times — on the assistant `message_end`, on
+/// `turn_end` and on `agent_end` — so exactly one of them may be read or the
+/// turn is counted three times. `turn_end` fires once per turn and is the one
+/// chosen; opencode reports on `step_finish`.
+///
+/// Both backends pre-total their counters, so the reported total is used
+/// verbatim rather than summed.
+struct GenericUsage;
+impl LineHandler for GenericUsage {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        let tokens = if ctx.is("turn_end") {
+            ctx.obj
+                .get("message")
+                .and_then(|m| m.get("usage"))
+                .and_then(|u| u.get("totalTokens"))
+                .and_then(Value::as_u64)
+        } else if ctx.is("step_finish") {
+            ctx.obj
+                .get("part")
+                .and_then(|p| p.get("tokens"))
+                .and_then(|t| t.get("total"))
+                .and_then(Value::as_u64)
+        } else {
+            return None;
+        };
+        // Claim `turn_end` either way — it is in the terminal set below and
+        // must not reach the timeline whether or not usage was present.
+        match tokens {
+            Some(n) => Some(Ok(usage_fact(n))),
+            None if ctx.is("turn_end") => Some(Ok(Outcome::dropped())),
+            None => None,
+        }
     }
+}
 
-    let kind = if matches!(ty, "assistant" | "text" | "message" | "message_update") {
-        LogKind::Agent
-    } else if matches!(ty, "thinking" | "reasoning") {
-        LogKind::Reasoning
-    } else if ty.starts_with("tool_") || ty == "tool_use" || ty == "tool_result" {
-        LogKind::Tool
-    } else {
-        LogKind::Agent
-    };
-
-    let meta = if ty == "message_update" {
-        INLINE_STREAM_META
-    } else {
-        ty
-    };
-
-    if kind == LogKind::Tool {
-        return Ok(make_tool_event(value, meta));
+struct TerminalDrop;
+impl LineHandler for TerminalDrop {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        ctx.is_any(&["result", "end", "turn_end", "agent_end"])
+            .then(|| Ok(Outcome::dropped()))
     }
-    let text = extract_text(value).unwrap_or_default();
-    Ok(if text.is_empty() {
-        None
-    } else {
-        Some(StreamEvent::new(kind, text, meta))
-    })
+}
+
+/// Terminal link: map the event name to a log kind and render its text.
+struct GenericText;
+impl LineHandler for GenericText {
+    fn handle(&self, ctx: &LineCtx) -> Claim {
+        let Some(ty) = ctx.ty else {
+            return Some(Err(ctx.type_error()));
+        };
+
+        let kind = if matches!(ty, "thinking" | "reasoning") {
+            LogKind::Reasoning
+        } else if ty.starts_with("tool_") || ty == "tool_use" || ty == "tool_result" {
+            LogKind::Tool
+        } else {
+            LogKind::Agent
+        };
+
+        let meta = if ty == "message_update" {
+            INLINE_STREAM_META
+        } else {
+            ty
+        };
+
+        if kind == LogKind::Tool {
+            return Some(Ok(Outcome::maybe_event(make_tool_event(ctx.node, meta))));
+        }
+        let text = extract_text(ctx.node).unwrap_or_default();
+        Some(Ok(if text.is_empty() {
+            Outcome::dropped()
+        } else {
+            Outcome::event(StreamEvent::new(kind, text, meta))
+        }))
+    }
 }
 
 // ─── Tool summaries ───────────────────────────────────────────────────────
@@ -470,6 +851,19 @@ fn extract_text(value: &Value) -> Option<String> {
             return Some(s.to_string());
         }
     }
+    // Codex 0.147 delivers its reply as `item.completed` with the text under
+    // `item`, and opencode nests every payload under `part`. Without these two
+    // probes both backends stream into the void: every line parses, yields no
+    // text, and is dropped.
+    for key in ["item", "part"] {
+        let Some(inner) = obj.get(key) else { continue };
+        if let Some(s) = inner.get("text").and_then(Value::as_str) {
+            return Some(s.to_string());
+        }
+        if let Some(s) = inner.get("content").and_then(Value::as_str) {
+            return Some(s.to_string());
+        }
+    }
     for key in ["toolName", "tool_name", "name", "command"] {
         if let Some(s) = obj.get(key).and_then(Value::as_str) {
             return Some(s.to_string());
@@ -499,6 +893,26 @@ mod tests {
             .unwrap()
             .into_iter()
             .next()
+    }
+
+    fn outcome(mode: StructuredMode, line: &str) -> Outcome {
+        parse_stream_json_with_facts(mode, line).unwrap()
+    }
+
+    /// The session id a line reports, if any.
+    fn session_id(mode: StructuredMode, line: &str) -> Option<String> {
+        outcome(mode, line).facts.into_iter().find_map(|f| match f {
+            TurnFact::SessionId(id) => Some(id),
+            _ => None,
+        })
+    }
+
+    /// The token count a line reports, if any.
+    fn tokens(mode: StructuredMode, line: &str) -> Option<u64> {
+        outcome(mode, line).facts.into_iter().find_map(|f| match f {
+            TurnFact::Usage { tokens, .. } => Some(tokens),
+            _ => None,
+        })
     }
 
     #[test]
@@ -766,5 +1180,149 @@ mod tests {
 
         let v: Value = serde_json::from_str(r#"{"nothing":1}"#).unwrap();
         assert_eq!(extract_text(&v), None);
+    }
+
+    // ── turn facts ────────────────────────────────────────────────────────
+    //
+    // Every line below is copied from a real capture of the CLI named, so the
+    // shapes are observed rather than assumed. See the accompanying comments
+    // for the per-backend counter semantics, which differ.
+
+    #[test]
+    fn claude_stamps_the_session_id_on_every_line() {
+        use StructuredMode::Claude;
+        // It rides on the opening `system` line, on the terminal `result`, and
+        // on lines the chain claims for their content — which is why it is
+        // harvested outside the chain rather than by a link.
+        for line in [
+            r#"{"type":"system","subtype":"init","session_id":"2aeaa771-367a"}"#,
+            r#"{"type":"system","subtype":"status","status":"requesting","session_id":"2aeaa771-367a"}"#,
+            r#"{"type":"assistant","message":{"content":[]},"session_id":"2aeaa771-367a"}"#,
+            r#"{"type":"result","subtype":"success","session_id":"2aeaa771-367a","usage":{}}"#,
+        ] {
+            assert_eq!(
+                session_id(Claude, line).as_deref(),
+                Some("2aeaa771-367a"),
+                "no session id from {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_result_reports_usage_and_stays_out_of_the_timeline() {
+        let line = r#"{"type":"result","subtype":"success","usage":{"input_tokens":12,"cache_creation_input_tokens":3,"cache_read_input_tokens":100,"output_tokens":5}}"#;
+        // Claude's four counters are disjoint, so they sum.
+        assert_eq!(tokens(StructuredMode::Claude, line), Some(120));
+        // Its text duplicates the streamed deltas and must not reach the log.
+        assert!(claude(line).is_none());
+    }
+
+    #[test]
+    fn codex_thread_started_reports_the_session_id() {
+        let line = r#"{"type":"thread.started","thread_id":"019ff05e-8a82-7972"}"#;
+        assert_eq!(
+            session_id(StructuredMode::Codex, line).as_deref(),
+            Some("019ff05e-8a82-7972")
+        );
+        assert!(codex(line).is_none());
+    }
+
+    #[test]
+    fn codex_usage_does_not_double_count_cached_input() {
+        // `cached_input_tokens` is a *subset* of `input_tokens` here, unlike
+        // claude's disjoint counters: 14382 + 5, not 14382 + 11008 + 5.
+        let line = r#"{"type":"turn.completed","usage":{"input_tokens":14382,"cached_input_tokens":11008,"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}"#;
+        assert_eq!(tokens(StructuredMode::Codex, line), Some(14387));
+        assert!(codex(line).is_none());
+    }
+
+    #[test]
+    fn codex_item_completed_renders_the_reply() {
+        // Regression: codex 0.147 delivers its whole reply this way. Before
+        // `extract_text` learned to look inside `item`, every codex turn
+        // rendered as nothing at all.
+        let e = codex(r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"ok"}}"#)
+            .unwrap();
+        assert_eq!(e.kind, LogKind::Agent);
+        assert_eq!(e.text, "ok");
+    }
+
+    #[test]
+    fn opencode_text_parts_render_and_carry_the_session_id() {
+        // Same regression class as codex: opencode nests everything under
+        // `part`, so its replies were invisible too.
+        let line = r#"{"type":"text","timestamp":1786444225958,"sessionID":"ses_00fa06fc","part":{"type":"text","text":"ok"}}"#;
+        let e = generic(line).unwrap();
+        assert_eq!(e.kind, LogKind::Agent);
+        assert_eq!(e.text, "ok");
+        assert_eq!(
+            session_id(StructuredMode::Generic, line).as_deref(),
+            Some("ses_00fa06fc")
+        );
+    }
+
+    #[test]
+    fn opencode_step_finish_reports_a_pretotalled_count() {
+        // `total` already includes input, output, reasoning and cache.
+        let line = r#"{"type":"step_finish","sessionID":"ses_00fa06fc","part":{"type":"step-finish","tokens":{"total":9977,"input":3278,"output":13,"reasoning":30,"cache":{"write":0,"read":6656}}}}"#;
+        assert_eq!(tokens(StructuredMode::Generic, line), Some(9977));
+        assert!(generic(line).is_none());
+    }
+
+    #[test]
+    fn pi_announces_its_session_id_on_the_opening_line() {
+        let line = r#"{"type":"session","version":3,"id":"019ff05f-aab5-7c4c","cwd":"/tmp"}"#;
+        assert_eq!(
+            session_id(StructuredMode::Generic, line).as_deref(),
+            Some("019ff05f-aab5-7c4c")
+        );
+    }
+
+    #[test]
+    fn pi_usage_is_counted_once_per_turn_from_turn_end() {
+        // pi repeats identical usage on the assistant `message_end`, on
+        // `turn_end` and on `agent_end`. Reading more than one would triple
+        // every turn, so only `turn_end` yields the fact.
+        let usage = r#""usage":{"input":907,"output":3,"cacheRead":1088,"totalTokens":1998}"#;
+        assert_eq!(
+            tokens(
+                StructuredMode::Generic,
+                &format!(r#"{{"type":"turn_end","message":{{{usage}}}}}"#)
+            ),
+            Some(1998)
+        );
+        for ty in ["message_end", "agent_end"] {
+            assert_eq!(
+                tokens(
+                    StructuredMode::Generic,
+                    &format!(r#"{{"type":"{ty}","message":{{{usage}}}}}"#)
+                ),
+                None,
+                "{ty} must not report usage"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_usage_precedes_the_terminal_drop() {
+        // `turn_end` is in the terminal-drop set, so a usage handler placed
+        // after it would never see the line. This guards that ordering.
+        let line = r#"{"type":"turn_end","message":{"usage":{"totalTokens":42}}}"#;
+        let out = outcome(StructuredMode::Generic, line);
+        assert_eq!(
+            out.facts,
+            vec![TurnFact::Usage {
+                tokens: 42,
+                cumulative: false
+            }]
+        );
+        assert!(out.events.is_empty(), "turn_end must stay out of the log");
+    }
+
+    #[test]
+    fn a_turn_end_without_usage_is_still_dropped() {
+        let out = outcome(StructuredMode::Generic, r#"{"type":"turn_end"}"#);
+        assert!(out.events.is_empty());
+        assert!(out.facts.is_empty());
     }
 }

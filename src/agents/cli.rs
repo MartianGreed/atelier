@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use super::parse::{parse_stream_json, StructuredMode};
+use super::parse::{parse_stream_json_with_facts, StructuredMode, TurnFact};
 use super::{append_agent_line, append_turn_failure, Backend};
 use crate::state::{LogKind, StateProvider, INLINE_STREAM_META};
 use crate::ui::text::{trim_ascii_ws, trim_ascii_ws_end};
@@ -157,11 +157,11 @@ impl Backend for Adapter {
         prompt: &str,
         cwd: Option<&Path>,
     ) -> Result<()> {
-        let model = sp
-            .get_session(session_id)
-            .ok()
-            .flatten()
-            .map(|s| s.model)
+        // One read for both: the turn's model and the id that continues the
+        // backend's conversation, learned from an earlier turn's stream.
+        let stored = sp.get_session(session_id).ok().flatten();
+        let (model, resume) = stored
+            .map(|s| (s.model, s.backend_session_id))
             .unwrap_or_default();
         let ctx = TurnCtx {
             kind: self.kind,
@@ -170,6 +170,7 @@ impl Backend for Adapter {
             session_id: session_id.to_string(),
             prompt: prompt.to_string(),
             model,
+            resume,
             cwd: cwd.map(Path::to_path_buf),
             sp,
         };
@@ -189,6 +190,7 @@ struct TurnCtx {
     session_id: String,
     prompt: String,
     model: String,
+    resume: String,
     cwd: Option<PathBuf>,
     sp: Arc<dyn StateProvider>,
 }
@@ -197,7 +199,14 @@ fn worker_main(ctx: TurnCtx, tracker: ActiveTable) {
     let sp = ctx.sp.as_ref();
     let sid = ctx.session_id.as_str();
 
-    let argv = build_argv(ctx.kind, &ctx.bin, &ctx.extra_args, &ctx.model, &ctx.prompt);
+    let argv = build_argv(
+        ctx.kind,
+        &ctx.bin,
+        &ctx.extra_args,
+        &ctx.model,
+        Some(ctx.resume.as_str()),
+        &ctx.prompt,
+    );
     let argv = maybe_wrap_with_node_path(ctx.kind, argv);
 
     let mut child = match spawn_child(&argv, ctx.cwd.as_deref()) {
@@ -339,7 +348,150 @@ fn tail_text(bytes: &[u8]) -> String {
     trim_ascii_ws(&String::from_utf8_lossy(slice)).to_string()
 }
 
+// ─── resume ───────────────────────────────────────────────────────────────
+
+/// How a backend is told to continue an existing conversation.
+///
+/// A chain rather than a `match` so the id-bearing backends stay separable
+/// from the fallback: `NoResume` is the terminal link, and a backend that
+/// never reports an id simply falls through to it and keeps starting cold
+/// instead of being silently handed a flag its CLI does not accept.
+trait ResumeStrategy: Sync {
+    fn claims(&self, kind: Kind) -> bool;
+
+    /// The argv fragment that continues `id`. Empty means the id rides
+    /// elsewhere — see `CodexResume`.
+    fn resume_args(&self, id: &str) -> Vec<String>;
+
+    /// Flags that already continue a conversation, so atelier must not add
+    /// its own on top.
+    fn user_override(&self) -> &'static [&'static str];
+}
+
+static RESUME_CHAIN: &[&dyn ResumeStrategy] = &[
+    &ClaudeResume,
+    &CodexResume,
+    &OpencodeResume,
+    &PiResume,
+    &NoResume,
+];
+
+fn resume_strategy(kind: Kind) -> &'static dyn ResumeStrategy {
+    RESUME_CHAIN
+        .iter()
+        .copied()
+        .find(|s| s.claims(kind))
+        .expect("NoResume terminates the chain")
+}
+
+struct ClaudeResume;
+impl ResumeStrategy for ClaudeResume {
+    fn claims(&self, kind: Kind) -> bool {
+        kind == Kind::Claude
+    }
+    fn resume_args(&self, id: &str) -> Vec<String> {
+        vec!["--resume".into(), id.into()]
+    }
+    fn user_override(&self) -> &'static [&'static str] {
+        &["--resume", "-r", "--continue", "-c"]
+    }
+}
+
+/// Codex is the odd one: resuming replaces the `exec` subcommand with
+/// `exec resume <ID>`, so the id is contributed by [`Subcommand`] and this
+/// strategy adds nothing of its own.
+struct CodexResume;
+impl ResumeStrategy for CodexResume {
+    fn claims(&self, kind: Kind) -> bool {
+        kind == Kind::Codex
+    }
+    fn resume_args(&self, _id: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn user_override(&self) -> &'static [&'static str] {
+        &["resume"]
+    }
+}
+
+struct OpencodeResume;
+impl ResumeStrategy for OpencodeResume {
+    fn claims(&self, kind: Kind) -> bool {
+        kind == Kind::Opencode
+    }
+    fn resume_args(&self, id: &str) -> Vec<String> {
+        vec!["--session".into(), id.into()]
+    }
+    fn user_override(&self) -> &'static [&'static str] {
+        &["--session", "-s", "--continue", "-c"]
+    }
+}
+
+struct PiResume;
+impl ResumeStrategy for PiResume {
+    fn claims(&self, kind: Kind) -> bool {
+        kind == Kind::Pi
+    }
+    fn resume_args(&self, id: &str) -> Vec<String> {
+        vec!["--session".into(), id.into()]
+    }
+    fn user_override(&self) -> &'static [&'static str] {
+        &["--session", "--session-id", "--continue", "-c", "-r"]
+    }
+}
+
+/// Terminal link: a backend with no continuation mechanism starts every turn
+/// cold, which is the pre-existing behavior.
+struct NoResume;
+impl ResumeStrategy for NoResume {
+    fn claims(&self, _kind: Kind) -> bool {
+        true
+    }
+    fn resume_args(&self, _id: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn user_override(&self) -> &'static [&'static str] {
+        &[]
+    }
+}
+
 // ─── argv ─────────────────────────────────────────────────────────────────
+
+/// Everything the argv chain reads.
+struct TurnSpec<'a> {
+    kind: Kind,
+    extra_args: &'a [String],
+    model: &'a str,
+    /// The backend's id for this conversation, when a previous turn reported
+    /// one and the user has not overridden continuation themselves.
+    resume: Option<&'a str>,
+    prompt: &'a str,
+}
+
+impl TurnSpec<'_> {
+    fn has_any(&self, needles: &[&str]) -> bool {
+        has_any(self.extra_args, needles)
+    }
+    fn has_flag(&self, flag: &str) -> bool {
+        has_flag_name(self.extra_args, flag)
+    }
+}
+
+/// A contributor to the command line.
+///
+/// Unlike the parse chain this is a pipeline, not first-claim-wins: every link
+/// runs, in order, and each is responsible for its own "the user already
+/// supplied this" guard. Order is behavior — `Prompt` must stay last.
+trait ArgvLink: Sync {
+    fn contribute(&self, spec: &TurnSpec, argv: &mut Vec<String>);
+}
+
+static ARGV_CHAIN: &[&dyn ArgvLink] = &[
+    &Subcommand,
+    &StreamingFormat,
+    &Resume,
+    &Model,
+    &Prompt,
+];
 
 /// Exact argv per backend. Every default is added only when the user's own
 /// `args` didn't already supply it.
@@ -348,79 +500,128 @@ pub fn build_argv(
     bin: &str,
     extra_args: &[String],
     model: &str,
+    resume: Option<&str>,
     prompt: &str,
 ) -> Vec<String> {
-    let mut argv: Vec<String> = Vec::with_capacity(extra_args.len() + 6);
+    // A user who drives continuation themselves owns it entirely.
+    let resume = resume.filter(|id| {
+        !id.is_empty() && !has_any(extra_args, resume_strategy(kind).user_override())
+    });
+    let spec = TurnSpec {
+        kind,
+        extra_args,
+        model,
+        resume,
+        prompt,
+    };
+
+    let mut argv: Vec<String> = Vec::with_capacity(extra_args.len() + 8);
     argv.push(bin.to_string());
     argv.extend(extra_args.iter().cloned());
-
-    // Subcommand.
-    match kind {
-        Kind::Claude => {
-            if !has_any(extra_args, &["--print", "-p"]) {
-                argv.push("--print".into());
-            }
-        }
-        Kind::Codex => {
-            if !has_any(extra_args, &["exec"]) {
-                argv.push("exec".into());
-            }
-        }
-        Kind::Opencode => {
-            if !has_any(extra_args, &["run"]) {
-                argv.push("run".into());
-            }
-        }
-        Kind::Pi => {}
+    for link in ARGV_CHAIN {
+        link.contribute(&spec, &mut argv);
     }
+    argv
+}
 
-    // Streaming defaults.
-    match kind {
-        Kind::Claude => {
-            if !has_flag_name(extra_args, "--output-format") {
-                argv.push("--output-format=stream-json".into());
-                // Nested deliberately: only meaningful alongside stream-json.
-                if !has_flag_name(extra_args, "--include-partial-messages") {
-                    argv.push("--include-partial-messages".into());
-                }
-                // claude >= 2.x refuses `--print --output-format=stream-json`
-                // without it: "requires --verbose".
-                if !has_flag_name(extra_args, "--verbose") {
-                    argv.push("--verbose".into());
+struct Subcommand;
+impl ArgvLink for Subcommand {
+    fn contribute(&self, spec: &TurnSpec, argv: &mut Vec<String>) {
+        match spec.kind {
+            Kind::Claude => {
+                if !spec.has_any(&["--print", "-p"]) {
+                    argv.push("--print".into());
                 }
             }
-        }
-        Kind::Codex => {
-            if !has_flag_name(extra_args, "--json") {
-                argv.push("--json".into());
+            Kind::Codex => {
+                if !spec.has_any(&["exec"]) {
+                    argv.push("exec".into());
+                }
+                // The one cross-link coupling in this chain: codex continues a
+                // conversation through its subcommand, not a flag, so the id
+                // is emitted here and `Resume` contributes nothing. Moving
+                // this after `Resume` would not help — `exec resume` must
+                // precede the id positionally.
+                if let Some(id) = spec.resume {
+                    argv.push("resume".into());
+                    argv.push(id.to_string());
+                }
             }
-        }
-        Kind::Opencode => {
-            if !has_flag_name(extra_args, "--format") {
-                argv.push("--format".into());
-                argv.push("json".into());
+            Kind::Opencode => {
+                if !spec.has_any(&["run"]) {
+                    argv.push("run".into());
+                }
             }
+            Kind::Pi => {}
         }
-        Kind::Pi => {
-            if !has_flag_name(extra_args, "--mode") {
-                argv.push("--mode".into());
-                argv.push("json".into());
+    }
+}
+
+struct StreamingFormat;
+impl ArgvLink for StreamingFormat {
+    fn contribute(&self, spec: &TurnSpec, argv: &mut Vec<String>) {
+        match spec.kind {
+            Kind::Claude => {
+                if !spec.has_flag("--output-format") {
+                    argv.push("--output-format=stream-json".into());
+                    // Nested deliberately: only meaningful alongside stream-json.
+                    if !spec.has_flag("--include-partial-messages") {
+                        argv.push("--include-partial-messages".into());
+                    }
+                    // claude >= 2.x refuses `--print --output-format=stream-json`
+                    // without it: "requires --verbose".
+                    if !spec.has_flag("--verbose") {
+                        argv.push("--verbose".into());
+                    }
+                }
+            }
+            Kind::Codex => {
+                if !spec.has_flag("--json") {
+                    argv.push("--json".into());
+                }
+            }
+            Kind::Opencode => {
+                if !spec.has_flag("--format") {
+                    argv.push("--format".into());
+                    argv.push("json".into());
+                }
+            }
+            Kind::Pi => {
+                if !spec.has_flag("--mode") {
+                    argv.push("--mode".into());
+                    argv.push("json".into());
+                }
+                if !spec.has_any(&["--print", "-p"]) {
+                    argv.push("-p".into());
+                }
             }
         }
     }
+}
 
-    if kind == Kind::Pi && !has_any(extra_args, &["--print", "-p"]) {
-        argv.push("-p".into());
+/// Continue the backend's own conversation instead of starting a new one.
+struct Resume;
+impl ArgvLink for Resume {
+    fn contribute(&self, spec: &TurnSpec, argv: &mut Vec<String>) {
+        let Some(id) = spec.resume else { return };
+        argv.extend(resume_strategy(spec.kind).resume_args(id));
     }
+}
 
-    // Model. Only when the session stores a real choice: the single-entry
-    // backends' placeholder ids ("codex", "opencode", "pi") equal the backend
-    // name and mean "the CLI's default".
-    if !model.is_empty() && model != kind.as_str() && !has_flag_name(extra_args, "--model") {
-        match kind {
+struct Model;
+impl ArgvLink for Model {
+    fn contribute(&self, spec: &TurnSpec, argv: &mut Vec<String>) {
+        // Only when the session stores a real choice: the single-entry
+        // backends' placeholder ids ("codex", "opencode", "pi") equal the
+        // backend name and mean "the CLI's default".
+        let model = spec.model;
+        if model.is_empty() || model == spec.kind.as_str() || spec.has_flag("--model") {
+            return;
+        }
+        match spec.kind {
             Kind::Claude => argv.push(format!("--model={}", claude_model_arg(model))),
             Kind::Codex => {
-                if !has_any(extra_args, &["-m"]) {
+                if !spec.has_any(&["-m"]) {
                     argv.push("--model".into());
                     argv.push(model.to_string());
                 }
@@ -436,9 +637,14 @@ pub fn build_argv(
             Kind::Opencode => {}
         }
     }
+}
 
-    argv.push(prompt.to_string());
-    argv
+/// Terminal link: the prompt is always the final positional argument.
+struct Prompt;
+impl ArgvLink for Prompt {
+    fn contribute(&self, spec: &TurnSpec, argv: &mut Vec<String>) {
+        argv.push(spec.prompt.to_string());
+    }
 }
 
 /// Map atelier's stored model ids to what the claude CLI accepts. The tier
@@ -721,24 +927,39 @@ fn emit_structured_line(
     mode: StructuredMode,
     line: &str,
 ) {
+    // Recognized: emit every event it carried (an `assistant` message can hold
+    // several tool calls); recognized-but-empty lines are deliberately
+    // swallowed. Unparseable: fall through and show the raw line.
     if line.starts_with('{') {
-        match parse_stream_json(mode, line) {
-            // Recognized: emit every event it carried (an `assistant` message
-            // can hold several tool calls); recognized-but-empty lines are
-            // deliberately swallowed.
-            Ok(events) => {
-                for event in events {
-                    if !event.text.is_empty() {
-                        append_agent_line(sp, session_id, event.kind, &event.text, &event.meta);
-                    }
+        if let Ok(outcome) = parse_stream_json_with_facts(mode, line) {
+            for event in outcome.events {
+                if !event.text.is_empty() {
+                    append_agent_line(sp, session_id, event.kind, &event.text, &event.meta);
                 }
-                return;
             }
-            // Unparseable: fall through and show the raw line.
-            Err(_) => {}
+            record_facts(sp, session_id, &outcome.facts);
+            return;
         }
     }
     emit_raw_chunk(sp, session_id, line, false);
+}
+
+/// Fold a line's non-textual facts into the session.
+///
+/// Infallible for the same reason as `append_agent_line`: a store write that
+/// fails must not abort a turn that is already streaming.
+fn record_facts(sp: &dyn StateProvider, session_id: &str, facts: &[TurnFact]) {
+    for fact in facts {
+        let written = match fact {
+            TurnFact::SessionId(id) => sp.set_backend_session(session_id, id),
+            TurnFact::Usage { tokens, cumulative } => {
+                sp.add_tokens(session_id, *tokens, *cumulative)
+            }
+        };
+        if let Err(e) = written {
+            tracing::warn!("agent: recording {fact:?} failed: {e}");
+        }
+    }
 }
 
 fn emit_raw_chunk(sp: &dyn StateProvider, session_id: &str, chunk: &str, inline: bool) {
@@ -759,7 +980,7 @@ mod tests {
 
     #[test]
     fn claude_default_argv() {
-        let argv = build_argv(Kind::Claude, "claude", &[], "", "do it");
+        let argv = build_argv(Kind::Claude, "claude", &[], "", None, "do it");
         assert_eq!(
             argv,
             args(&[
@@ -775,7 +996,7 @@ mod tests {
 
     #[test]
     fn a_user_supplied_verbose_flag_is_not_duplicated() {
-        let argv = build_argv(Kind::Claude, "claude", &args(&["--verbose"]), "", "x");
+        let argv = build_argv(Kind::Claude, "claude", &args(&["--verbose"]), "", None, "x");
         assert_eq!(argv.iter().filter(|a| *a == "--verbose").count(), 1);
     }
 
@@ -783,19 +1004,19 @@ mod tests {
     fn a_user_supplied_output_format_suppresses_verbose_too() {
         // If the user forces a non-stream format, we must not force --verbose
         // on them either — the whole nested block is theirs to manage.
-        let argv = build_argv(Kind::Claude, "claude", &args(&["--output-format=text"]), "", "x");
+        let argv = build_argv(Kind::Claude, "claude", &args(&["--output-format=text"]), "", None, "x");
         assert!(!argv.iter().any(|a| a == "--verbose"));
     }
 
     #[test]
     fn codex_default_argv() {
-        let argv = build_argv(Kind::Codex, "codex", &[], "codex", "do it");
+        let argv = build_argv(Kind::Codex, "codex", &[], "codex", None, "do it");
         assert_eq!(argv, args(&["codex", "exec", "--json", "do it"]));
     }
 
     #[test]
     fn opencode_default_argv() {
-        let argv = build_argv(Kind::Opencode, "opencode", &[], "opencode", "do it");
+        let argv = build_argv(Kind::Opencode, "opencode", &[], "opencode", None, "do it");
         assert_eq!(
             argv,
             args(&["opencode", "run", "--format", "json", "do it"])
@@ -804,13 +1025,13 @@ mod tests {
 
     #[test]
     fn pi_default_argv() {
-        let argv = build_argv(Kind::Pi, "pi", &[], "pi", "do it");
+        let argv = build_argv(Kind::Pi, "pi", &[], "pi", None, "do it");
         assert_eq!(argv, args(&["pi", "--mode", "json", "-p", "do it"]));
     }
 
     #[test]
     fn user_supplied_flags_suppress_the_defaults() {
-        let argv = build_argv(Kind::Claude, "claude", &args(&["-p"]), "", "x");
+        let argv = build_argv(Kind::Claude, "claude", &args(&["-p"]), "", None, "x");
         assert_eq!(argv.iter().filter(|a| *a == "--print").count(), 0);
 
         let argv = build_argv(
@@ -818,43 +1039,44 @@ mod tests {
             "claude",
             &args(&["--output-format=json"]),
             "",
+            None,
             "x",
         );
         assert!(!argv.iter().any(|a| a == "--output-format=stream-json"));
         assert!(!argv.iter().any(|a| a == "--include-partial-messages"));
 
-        let argv = build_argv(Kind::Codex, "codex", &args(&["exec", "--json"]), "", "x");
+        let argv = build_argv(Kind::Codex, "codex", &args(&["exec", "--json"]), "", None, "x");
         assert_eq!(argv, args(&["codex", "exec", "--json", "x"]));
 
-        let argv = build_argv(Kind::Pi, "pi", &args(&["--mode", "text", "-p"]), "", "x");
+        let argv = build_argv(Kind::Pi, "pi", &args(&["--mode", "text", "-p"]), "", None, "x");
         assert_eq!(argv, args(&["pi", "--mode", "text", "-p", "x"]));
     }
 
     #[test]
     fn the_prompt_is_always_the_final_argument() {
         for kind in [Kind::Claude, Kind::Codex, Kind::Opencode, Kind::Pi] {
-            let argv = build_argv(kind, kind.default_bin(), &[], "opus-4.6", "the prompt");
+            let argv = build_argv(kind, kind.default_bin(), &[], "opus-4.6", None, "the prompt");
             assert_eq!(argv.last().unwrap(), "the prompt");
         }
     }
 
     #[test]
     fn the_session_model_reaches_the_claude_argv_as_a_tier_alias() {
-        let argv = build_argv(Kind::Claude, "claude", &[], "fable", "x");
+        let argv = build_argv(Kind::Claude, "claude", &[], "fable", None, "x");
         assert!(argv.iter().any(|a| a == "--model=fable"), "{argv:?}");
         // Versioned legacy ids collapse onto their alias.
-        let argv = build_argv(Kind::Claude, "claude", &[], "opus-4.6", "x");
+        let argv = build_argv(Kind::Claude, "claude", &[], "opus-4.6", None, "x");
         assert!(argv.iter().any(|a| a == "--model=opus"), "{argv:?}");
-        let argv = build_argv(Kind::Claude, "claude", &[], "haiku-4.5", "x");
+        let argv = build_argv(Kind::Claude, "claude", &[], "haiku-4.5", None, "x");
         assert!(argv.iter().any(|a| a == "--model=haiku"), "{argv:?}");
         // Ids we don't recognize pass through untouched.
-        let argv = build_argv(Kind::Claude, "claude", &[], "claude-custom-1", "x");
+        let argv = build_argv(Kind::Claude, "claude", &[], "claude-custom-1", None, "x");
         assert!(argv.iter().any(|a| a == "--model=claude-custom-1"));
     }
 
     #[test]
     fn a_picked_pi_model_is_passed_as_provider_slash_id() {
-        let argv = build_argv(Kind::Pi, "pi", &[], "anthropic/claude-fable-5", "x");
+        let argv = build_argv(Kind::Pi, "pi", &[], "anthropic/claude-fable-5", None, "x");
         let pos = argv.iter().position(|a| a == "--model").expect("--model");
         assert_eq!(argv[pos + 1], "anthropic/claude-fable-5");
         assert_eq!(argv.last().unwrap(), "x");
@@ -887,6 +1109,7 @@ mod tests {
             "claude",
             &args(&["--model=claude-x"]),
             "opus-4.6",
+            None,
             "x",
         );
         assert_eq!(
@@ -894,7 +1117,7 @@ mod tests {
             1
         );
 
-        let argv = build_argv(Kind::Codex, "codex", &args(&["-m", "gpt-x"]), "o3", "x");
+        let argv = build_argv(Kind::Codex, "codex", &args(&["-m", "gpt-x"]), "o3", None, "x");
         assert!(!argv.iter().any(|a| a == "--model"));
     }
 
@@ -906,11 +1129,11 @@ mod tests {
             (Kind::Opencode, "opencode"),
             (Kind::Pi, "pi"),
         ] {
-            let argv = build_argv(kind, kind.default_bin(), &[], id, "x");
+            let argv = build_argv(kind, kind.default_bin(), &[], id, None, "x");
             assert!(!argv.iter().any(|a| a.contains("--model")), "{argv:?}");
         }
         // Legacy/mock sessions may have an empty model.
-        let argv = build_argv(Kind::Claude, "claude", &[], "", "x");
+        let argv = build_argv(Kind::Claude, "claude", &[], "", None, "x");
         assert!(!argv.iter().any(|a| a.starts_with("--model")));
     }
 
@@ -948,6 +1171,102 @@ mod tests {
         assert!(has_flag_name(&args(&["--format"]), "--format"));
         assert!(has_flag_name(&args(&["--format=json"]), "--format"));
         assert!(!has_flag_name(&args(&["--formatting"]), "--format"));
+    }
+
+    // ── resume ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn each_backend_continues_its_conversation_its_own_way() {
+        // Every flag below was verified against the real CLI: a second turn
+        // carrying it recalled the first turn's prompt verbatim.
+        let claude = build_argv(Kind::Claude, "claude", &[], "", Some("sess-1"), "x");
+        assert!(
+            claude.windows(2).any(|w| w == ["--resume", "sess-1"]),
+            "{claude:?}"
+        );
+
+        let opencode = build_argv(Kind::Opencode, "opencode", &[], "", Some("ses_1"), "x");
+        assert!(
+            opencode.windows(2).any(|w| w == ["--session", "ses_1"]),
+            "{opencode:?}"
+        );
+
+        let pi = build_argv(Kind::Pi, "pi", &[], "", Some("019f-aab5"), "x");
+        assert!(
+            pi.windows(2).any(|w| w == ["--session", "019f-aab5"]),
+            "{pi:?}"
+        );
+    }
+
+    #[test]
+    fn codex_resumes_through_its_subcommand_not_a_flag() {
+        let argv = build_argv(Kind::Codex, "codex", &[], "", Some("019ff05e"), "do it");
+        // `exec resume <ID>` — the id is positional and must directly follow
+        // the subcommand, which is why Subcommand emits it rather than Resume.
+        assert_eq!(
+            argv,
+            args(&[
+                "codex",
+                "exec",
+                "resume",
+                "019ff05e",
+                "--json",
+                "do it"
+            ])
+        );
+    }
+
+    #[test]
+    fn no_resume_id_reproduces_the_original_argv() {
+        // The first turn of a session, and every turn before this feature
+        // existed, must produce byte-identical command lines.
+        for (kind, bin) in [
+            (Kind::Claude, "claude"),
+            (Kind::Codex, "codex"),
+            (Kind::Opencode, "opencode"),
+            (Kind::Pi, "pi"),
+        ] {
+            for resume in [None, Some("")] {
+                assert_eq!(
+                    build_argv(kind, bin, &[], "", resume, "x"),
+                    build_argv(kind, bin, &[], "", None, "x"),
+                    "{kind:?} with {resume:?}"
+                );
+                assert!(!build_argv(kind, bin, &[], "", resume, "x")
+                    .iter()
+                    .any(|a| a == "resume" || a.starts_with("--resume")));
+            }
+        }
+    }
+
+    #[test]
+    fn a_user_driving_continuation_themselves_keeps_control() {
+        // If the user's own args already continue a conversation, atelier must
+        // not stack its own id on top — the two would fight over which
+        // conversation the turn belongs to.
+        for (kind, bin, user) in [
+            (Kind::Claude, "claude", "--continue"),
+            (Kind::Claude, "claude", "-r"),
+            (Kind::Opencode, "opencode", "--continue"),
+            (Kind::Opencode, "opencode", "-s"),
+            (Kind::Pi, "pi", "--session-id"),
+            (Kind::Codex, "codex", "resume"),
+        ] {
+            let argv = build_argv(kind, bin, &args(&[user]), "", Some("mine"), "x");
+            assert!(
+                !argv.iter().any(|a| a == "mine"),
+                "{kind:?} {user}: {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_resume_chain_is_terminated() {
+        // Every backend resolves, so `resume_strategy` never falls off the end.
+        for kind in [Kind::Claude, Kind::Codex, Kind::Opencode, Kind::Pi] {
+            let _ = resume_strategy(kind);
+        }
+        assert!(NoResume.claims(Kind::Claude), "the terminal link must be total");
     }
 
     #[test]
@@ -991,6 +1310,7 @@ mod tests {
                     started_at_ms: 0,
                     updated_at_ms: 0,
                     tokens: 0,
+                    backend_session_id: String::new(),
                     log: Vec::new(),
                 })
                 .unwrap();
@@ -1011,7 +1331,12 @@ mod tests {
 
         /// Poll until `pred` holds or the deadline passes.
         fn wait_for(&self, pred: impl Fn(&Session) -> bool) -> Session {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            self.wait_for_secs(10, pred)
+        }
+
+        /// `wait_for` with a longer budget, for turns that hit a real API.
+        fn wait_for_secs(&self, secs: u64, pred: impl Fn(&Session) -> bool) -> Session {
+            let deadline = Instant::now() + Duration::from_secs(secs);
             loop {
                 let s = self.store.get_session("s1").unwrap().unwrap();
                 if pred(&s) {
@@ -1033,6 +1358,75 @@ mod tests {
 
     fn has_complete(s: &Session) -> bool {
         s.log.iter().any(|e| e.kind == LogKind::Complete)
+    }
+
+    fn completed_turns(s: &Session) -> usize {
+        s.log.iter().filter(|e| e.kind == LogKind::Complete).count()
+    }
+
+    #[test]
+    fn a_second_turn_resumes_the_conversation_the_first_one_opened() {
+        let fx = Fixture::new("resume");
+        // A fake claude that records its own argv and reports a session id and
+        // usage the way the real CLI does.
+        let argv_log = fx.dir.join("argv.log");
+        let bin = fx.script(&format!(
+            r#"echo "$@" >> {}
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-abc"}}'
+printf '%s\n' '{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"hi"}}}}'
+printf '%s\n' '{{"type":"result","subtype":"success","session_id":"sess-abc","usage":{{"input_tokens":10,"output_tokens":5}}}}'
+exit 0"#,
+            argv_log.display()
+        ));
+        let adapter = Adapter::new(Kind::Claude, bin, vec![]);
+
+        adapter
+            .run_turn(fx.store.clone(), "s1", "first", None)
+            .unwrap();
+        let s = fx.wait_for(has_complete);
+        // The id the stream reported is now the session's.
+        assert_eq!(s.backend_session_id, "sess-abc");
+        assert_eq!(s.tokens, 15);
+
+        adapter
+            .run_turn(fx.store.clone(), "s1", "second", None)
+            .unwrap();
+        let s = fx.wait_for(|s| completed_turns(s) == 2);
+        // Usage accumulates across turns rather than overwriting.
+        assert_eq!(s.tokens, 30);
+
+        let recorded = std::fs::read_to_string(&argv_log).unwrap();
+        let turns: Vec<&str> = recorded.lines().collect();
+        assert_eq!(turns.len(), 2, "{recorded}");
+        // Turn 1 had no id to resume; turn 2 replays the one it learned.
+        assert!(!turns[0].contains("--resume"), "turn 1: {}", turns[0]);
+        assert!(
+            turns[1].contains("--resume sess-abc"),
+            "turn 2: {}",
+            turns[1]
+        );
+    }
+
+    #[test]
+    fn a_cancelled_first_turn_leaves_nothing_to_resume() {
+        // The id arrives mid-stream, so a turn killed before it lands must not
+        // leave a half-learned id behind for the next turn to replay.
+        let fx = Fixture::new("resume-cancel");
+        let bin = fx.script("sleep 30\nexit 0");
+        let adapter = Adapter::new(Kind::Claude, bin, vec![]);
+        adapter
+            .run_turn(fx.store.clone(), "s1", "first", None)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !adapter.cancel_session("s1") {
+            assert!(Instant::now() < deadline, "child never registered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let s = fx.wait_for(has_complete);
+        assert_eq!(s.backend_session_id, "");
+        assert_eq!(s.tokens, 0);
     }
 
     #[test]
@@ -1155,6 +1549,103 @@ sleep 60"#,
             .log
             .iter()
             .any(|e| e.kind == LogKind::Agent && e.content == "plain text, not json"));
+    }
+
+    /// Drive a real backend through two turns and prove the second one
+    /// continued the first. A cold agent cannot answer the recall question, so
+    /// this is the definitive check that continuity works — argv shape,
+    /// id capture and replay all together.
+    fn real_backend_remembers_across_turns(kind: Kind, bin: &str) {
+        let fx = Fixture::new(&format!("real-resume-{}", kind.as_str()));
+        // The fixture's placeholder model would reach the CLI as `--model m`
+        // and be rejected. Storing the backend's own name is the id the picker
+        // uses for "whatever the CLI defaults to", so no flag is emitted.
+        fx.store.set_session_model("s1", kind.as_str()).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let adapter = Adapter::new(kind, bin, vec![]);
+
+        adapter
+            .run_turn(
+                fx.store.clone(),
+                "s1",
+                "Remember this word: zanzibar. Reply with exactly: ok",
+                Some(&cwd),
+            )
+            .unwrap();
+        let first = fx.wait_for_secs(180, has_complete);
+        assert!(
+            !first.backend_session_id.is_empty(),
+            "{} reported no session id; log: {:#?}",
+            kind.as_str(),
+            first.log
+        );
+        assert!(
+            first.tokens > 0,
+            "{} reported no usage; log: {:#?}",
+            kind.as_str(),
+            first.log
+        );
+
+        adapter
+            .run_turn(
+                fx.store.clone(),
+                "s1",
+                "What word did I ask you to remember? Reply with only that word.",
+                Some(&cwd),
+            )
+            .unwrap();
+        let second = fx.wait_for_secs(180, |s| completed_turns(s) == 2);
+
+        let replies: String = second
+            .log
+            .iter()
+            .filter(|e| e.kind == LogKind::Agent)
+            .map(|e| e.content.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            replies.contains("zanzibar"),
+            "{} did not carry the conversation across turns; replies were:\n{replies}",
+            kind.as_str()
+        );
+        assert_eq!(
+            second.backend_session_id, first.backend_session_id,
+            "the conversation id must be stable across turns"
+        );
+        assert!(
+            second.tokens > first.tokens,
+            "usage must accumulate: {} then {}",
+            first.tokens,
+            second.tokens
+        );
+    }
+
+    #[test]
+    #[ignore = "spends a real API call"]
+    fn real_codex_remembers_across_turns() {
+        real_backend_remembers_across_turns(Kind::Codex, "codex");
+    }
+
+    #[test]
+    #[ignore = "spends a real API call"]
+    fn real_opencode_remembers_across_turns() {
+        real_backend_remembers_across_turns(Kind::Opencode, "opencode");
+    }
+
+    #[test]
+    #[ignore = "spends a real API call"]
+    fn real_pi_remembers_across_turns() {
+        real_backend_remembers_across_turns(Kind::Pi, "pi");
+    }
+
+    #[test]
+    #[ignore = "spends a real API call"]
+    fn real_claude_remembers_across_turns() {
+        // The child inherits atelier's environment, so a stale
+        // `ANTHROPIC_API_KEY` takes precedence over the claude.ai login and
+        // this fails with an auth error rather than a continuity one. Run as
+        // `env -u ANTHROPIC_API_KEY cargo test ... -- --ignored` if so.
+        real_backend_remembers_across_turns(Kind::Claude, "claude");
     }
 
     #[test]

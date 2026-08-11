@@ -245,6 +245,46 @@ impl StateProvider for JsonStore {
         self.touched(session_id);
         Ok(())
     }
+
+    /// In place under the lock, for `set_session_model`'s reason: a
+    /// read-modify-`create_session` would drop log entries an agent worker
+    /// appends in the window between the read and the write.
+    fn set_backend_session(&self, session_id: &str, backend_session_id: &str) -> Result<()> {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(session) = inner.sessions.get_mut(session_id) else {
+                anyhow::bail!("session not found: {session_id}");
+            };
+            // opencode and claude repeat the id on every line of the stream.
+            // Returning early keeps that from waking the writer and redrawing
+            // the UI once per line.
+            if session.backend_session_id == backend_session_id {
+                return Ok(());
+            }
+            session.backend_session_id = backend_session_id.to_string();
+        }
+        self.touched(session_id);
+        Ok(())
+    }
+
+    fn add_tokens(&self, session_id: &str, tokens: u64, cumulative: bool) -> Result<()> {
+        if tokens == 0 {
+            return Ok(());
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(session) = inner.sessions.get_mut(session_id) else {
+                anyhow::bail!("session not found: {session_id}");
+            };
+            session.tokens = if cumulative {
+                tokens.max(session.tokens)
+            } else {
+                session.tokens.saturating_add(tokens)
+            };
+        }
+        self.touched(session_id);
+        Ok(())
+    }
 }
 
 fn session_path(base: &Path, id: &str) -> PathBuf {
@@ -398,6 +438,7 @@ mod tests {
             started_at_ms: started,
             updated_at_ms: started,
             tokens: 0,
+            backend_session_id: String::new(),
             log: Vec::new(),
         }
     }
@@ -481,6 +522,79 @@ mod tests {
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].id, "newer");
         assert_eq!(sessions[1].id, "older");
+    }
+
+    #[test]
+    fn add_tokens_accumulates_each_turns_usage() {
+        let tmp = TempDir::new("tokens-add");
+        let store = JsonStore::open(tmp.path()).unwrap();
+        store
+            .create_session(session("t1", "x", 0, SessionStatus::Running))
+            .unwrap();
+
+        // Every backend measured reports per-turn, so turns sum.
+        store.add_tokens("t1", 14_387, false).unwrap();
+        store.add_tokens("t1", 29_163, false).unwrap();
+        assert_eq!(store.get_session("t1").unwrap().unwrap().tokens, 43_550);
+    }
+
+    #[test]
+    fn add_tokens_takes_the_larger_value_from_a_cumulative_reporter() {
+        let tmp = TempDir::new("tokens-cumulative");
+        let store = JsonStore::open(tmp.path()).unwrap();
+        store
+            .create_session(session("t1", "x", 0, SessionStatus::Running))
+            .unwrap();
+
+        store.add_tokens("t1", 500, true).unwrap();
+        store.add_tokens("t1", 1_200, true).unwrap();
+        // A repeat of an already-seen total must not inflate the count.
+        store.add_tokens("t1", 1_200, true).unwrap();
+        assert_eq!(store.get_session("t1").unwrap().unwrap().tokens, 1_200);
+    }
+
+    #[test]
+    fn set_backend_session_does_not_notify_when_the_id_is_unchanged() {
+        let tmp = TempDir::new("resume-id");
+        let store = JsonStore::open(tmp.path()).unwrap();
+        store
+            .create_session(session("t1", "x", 0, SessionStatus::Running))
+            .unwrap();
+
+        let notifies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&notifies);
+        store.set_notifier(Box::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        // opencode and claude stamp the id on every line of the stream, so the
+        // repeats must be free: one write, then nothing.
+        for _ in 0..50 {
+            store.set_backend_session("t1", "ses_00fa06fc").unwrap();
+        }
+        assert_eq!(notifies.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            store.get_session("t1").unwrap().unwrap().backend_session_id,
+            "ses_00fa06fc"
+        );
+    }
+
+    #[test]
+    fn a_backend_session_id_survives_a_reopen() {
+        let tmp = TempDir::new("resume-persist");
+        {
+            let store = JsonStore::open(tmp.path()).unwrap();
+            store
+                .create_session(session("t1", "x", 0, SessionStatus::Running))
+                .unwrap();
+            store.set_backend_session("t1", "019ff05e-8a82").unwrap();
+            store.add_tokens("t1", 1_998, false).unwrap();
+            store.flush_now().unwrap();
+        }
+        let store = JsonStore::open(tmp.path()).unwrap();
+        let s = store.get_session("t1").unwrap().unwrap();
+        assert_eq!(s.backend_session_id, "019ff05e-8a82");
+        assert_eq!(s.tokens, 1_998);
     }
 
     #[test]

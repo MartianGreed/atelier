@@ -122,6 +122,7 @@ pub fn render(
         root.width(),
         root.height(),
         state.inspector_open,
+        state.sidebar_open,
         state.wants_prompt_context(),
         hard_lines,
     );
@@ -131,6 +132,7 @@ pub fn render(
         root.width(),
         root.height(),
         state.inspector_open,
+        state.sidebar_open,
         state.wants_prompt_context(),
         visual_lines,
     );
@@ -372,16 +374,16 @@ fn draw_footer(foot: &mut Pane<'_>, cfg: &Config, skin: &Skin, state: &State, bu
 
     let hint = match (state.mode, state.focus, busy) {
         (Mode::Normal, Focus::Sidebar, _) => {
-            "[/] search    [j/k] agents    [enter] open    [a] new agent    [c] clear    [d] delete    [i] insert".to_string()
+            "[j/k] agents    [enter] open    [ctrl+h] hide    [/] search    [a] new agent    [c] clear    [d] delete    [i] insert".to_string()
         }
         (Mode::Insert, _, true) => {
-            "[esc] normal    [esc esc] cancel request    [enter] run    [ctrl+j] newline    [ctrl+u/d] scroll".to_string()
+            "[esc] normal    [esc esc] cancel request    [enter] run    [ctrl+j] newline    [ctrl+h] agents    [ctrl+u/d] scroll".to_string()
         }
         (Mode::Insert, _, false) => {
-            "[esc] normal    [ctrl+c] normal    [enter] run    [ctrl+j] newline    [ctrl+u/d] scroll".to_string()
+            "[esc] normal    [ctrl+c] normal    [enter] run    [ctrl+j] newline    [ctrl+h] agents    [ctrl+u/d] scroll".to_string()
         }
         (Mode::Normal, _, _) => format!(
-            "[/] search    [j/k] agents    [i] insert    [enter] open    [{new_session}] new session    [esc] back"
+            "[ctrl+h] agents    [/] search    [j/k] move    [i] insert    [enter] open    [{new_session}] new session    [esc] back"
         ),
     };
     foot.print(&[Span::styled(hint, st(p.dim, p.surface))], 2, row);
@@ -586,7 +588,9 @@ fn draw_main(
         );
         let meta = format!(
             "model {}    branch {}    tokens {}",
-            session.model, session.branch, session.tokens
+            session.model,
+            session.branch,
+            crate::ui::text::tokens_format(session.tokens)
         );
         head.print(
             &[Span::styled(
@@ -1349,6 +1353,7 @@ mod tests {
             started_at_ms: 0,
             updated_at_ms: 0,
             tokens: 12_480,
+            backend_session_id: String::new(),
             log,
         }
     }
@@ -1372,6 +1377,44 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    #[test]
+    fn the_header_humanizes_the_token_count() {
+        let session = session_with(vec![LogEntry::new(1, LogKind::User, "hello")]);
+        let mut state = State::new();
+        let out = render_lines(180, 48, &mut state, &session, false).join("\n");
+        // 12_480 reads as "12k", the same way the dashboard card renders it.
+        assert!(out.contains("tokens 12k"), "{out}");
+        assert!(!out.contains("tokens 12480"));
+    }
+
+    #[test]
+    fn toggling_the_sidebar_removes_and_restores_the_project_list() {
+        let session = session_with(vec![LogEntry::new(1, LogKind::User, "hello")]);
+        let mut state = State::new();
+
+        let open = render_lines(180, 48, &mut state, &session, false).join("\n");
+        assert!(open.contains("Projects"), "the project list header is drawn");
+        assert!(open.contains("~/code/sqlv"));
+
+        state.sidebar_open = false;
+        let closed = render_lines(180, 48, &mut state, &session, false).join("\n");
+        assert!(!closed.contains("Projects"), "the whole pane is gone");
+        assert!(closed.contains("Activity"), "the inspector is untouched");
+
+        state.sidebar_open = true;
+        let reopened = render_lines(180, 48, &mut state, &session, false).join("\n");
+        assert_eq!(reopened, open, "toggling back is lossless");
+    }
+
+    #[test]
+    fn an_open_sidebar_still_draws_on_a_narrow_terminal() {
+        // Below the old 84-column breakpoint the pane used to disappear.
+        let session = session_with(vec![LogEntry::new(1, LogKind::User, "hello")]);
+        let mut state = State::new();
+        let all = render_lines(70, 30, &mut state, &session, false).join("\n");
+        assert!(all.contains("Projects"));
     }
 
     #[test]
@@ -1663,6 +1706,7 @@ pub(crate) mod tests_support {
             started_at_ms: 0,
             updated_at_ms: 0,
             tokens: 12480,
+            backend_session_id: String::new(),
             log: vec![
                 LogEntry::new(68_160_000, LogKind::User, "Add a --json flag to the viewer"),
                 LogEntry::new(68_161_000, LogKind::Tool, "read — src/main.rs")

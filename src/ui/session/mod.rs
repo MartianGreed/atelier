@@ -56,9 +56,69 @@ pub struct ModelOption {
     pub description: String,
 }
 
+pub struct CatalogModel {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub backend: &'static str,
+    pub description: &'static str,
+}
+
+/// The built-in model catalog, keyed by backend. Sessions choose their agent up
+/// front and their model from here, in-session, via `/model`.
+///
+/// The claude ids are the CLI's tier aliases ("an alias for the latest model,
+/// e.g. 'fable', 'opus', or 'sonnet'" per `claude --help`), so they keep
+/// resolving to the newest version of each tier; the labels name the current
+/// versions. The single-entry backends carry a placeholder whose id is the
+/// backend name, which the argv builder reads as "whatever the CLI defaults to".
+pub const MODELS: [CatalogModel; 7] = [
+    CatalogModel {
+        id: "fable",
+        label: "Claude Fable 5",
+        backend: "claude",
+        description: "Mythos-tier reasoning above Opus for the hardest work.",
+    },
+    CatalogModel {
+        id: "opus",
+        label: "Claude Opus 4.8",
+        backend: "claude",
+        description: "Deep reasoning for complex rewrites and architecture.",
+    },
+    CatalogModel {
+        id: "sonnet",
+        label: "Claude Sonnet 5",
+        backend: "claude",
+        description: "Balanced speed and quality for most coding tasks.",
+    },
+    CatalogModel {
+        id: "haiku",
+        label: "Claude Haiku 4.5",
+        backend: "claude",
+        description: "Fast and affordable for small tasks and refactors.",
+    },
+    CatalogModel {
+        id: "codex",
+        label: "Codex default",
+        backend: "codex",
+        description: "Whatever model the codex CLI is configured to use.",
+    },
+    CatalogModel {
+        id: "opencode",
+        label: "OpenCode default",
+        backend: "opencode",
+        description: "Whatever model the opencode CLI is configured to use.",
+    },
+    CatalogModel {
+        id: "pi",
+        label: "Pi default",
+        backend: "pi",
+        description: "Whatever model the pi CLI is configured to use.",
+    },
+];
+
 /// The built-in catalog entries for one backend, from [`MODELS`].
 pub fn builtin_model_options(backend: &str) -> Vec<ModelOption> {
-    crate::ui::new_session::MODELS
+    MODELS
         .iter()
         .filter(|m| m.backend == backend)
         .map(|m| ModelOption {
@@ -85,10 +145,39 @@ pub fn filter_model_options<'a>(options: &'a [ModelOption], query: &str) -> Vec<
 
 /// Is this catalog entry the session's stored model? Also matches versioned
 /// legacy ids against today's tier aliases ("opus-4.6" ↔ "opus").
+///
+/// The suffix rule is scoped to the claude aliases on purpose. The live
+/// catalogs contain genuine prefix pairs — codex lists both `gpt-5.4` and
+/// `gpt-5.4-mini` — and folding the longer into the shorter would check the
+/// wrong row and make switching between the two a silent no-op.
 pub fn model_matches(candidate_id: &str, session_model: &str) -> bool {
-    session_model == candidate_id
-        || (session_model.starts_with(candidate_id)
-            && session_model.as_bytes().get(candidate_id.len()) == Some(&b'-'))
+    if session_model == candidate_id {
+        return true;
+    }
+    is_claude_alias(candidate_id)
+        && session_model.starts_with(candidate_id)
+        && session_model.as_bytes().get(candidate_id.len()) == Some(&b'-')
+}
+
+fn is_claude_alias(id: &str) -> bool {
+    MODELS.iter().any(|m| m.backend == "claude" && m.id == id)
+}
+
+/// Make sure the session's own model is representable in the picker.
+///
+/// A model an older atelier stored, or one the CLI has since dropped, would
+/// otherwise be invisible: no row would carry the check and the user could not
+/// tell what the session actually runs. The row is informational — selecting it
+/// matches the stored model, so `apply_model_selection` writes nothing back.
+pub fn ensure_current_model_row(options: &mut Vec<ModelOption>, session_model: &str, backend: &str) {
+    if session_model.is_empty() || options.iter().any(|m| model_matches(&m.id, session_model)) {
+        return;
+    }
+    options.push(ModelOption {
+        id: session_model.to_string(),
+        label: session_model.to_string(),
+        description: format!("current session model · not listed by {backend}"),
+    });
 }
 
 #[derive(Debug)]
@@ -201,6 +290,7 @@ pub struct State {
     pub pending_delete_session_id: Option<String>,
     pub pending_clear_session_id: Option<String>,
     pub inspector_open: bool,
+    pub sidebar_open: bool,
     pub prompt: TextBuf,
     pub prompt_history_active: bool,
     /// 0 is the most recent user prompt; larger is older.
@@ -233,6 +323,7 @@ impl State {
             pending_delete_session_id: None,
             pending_clear_session_id: None,
             inspector_open: true,
+            sidebar_open: true,
             prompt: TextBuf::new(),
             prompt_history_active: false,
             prompt_history_index: 0,
@@ -243,8 +334,8 @@ impl State {
         }
     }
 
-    /// Full reset. Deliberately preserves `inspector_open` — it is a user
-    /// preference, not per-session state.
+    /// Full reset. Deliberately preserves `inspector_open` and `sidebar_open` —
+    /// they are user preferences, not per-session state.
     pub fn reset(&mut self) {
         self.reset_common();
         self.sidebar_selected = 0;
@@ -395,6 +486,7 @@ pub fn compute_session_layout(
     width: u16,
     height: u16,
     inspector_open: bool,
+    sidebar_open: bool,
     wants_prompt_context: bool,
     prompt_line_count: u16,
 ) -> SessionLayout {
@@ -431,14 +523,19 @@ pub fn compute_session_layout(
         (base_prompt_h + extra_input_rows).min(prompt_cap)
     };
 
-    let sidebar_w: u16 = if width >= 150 {
+    // An explicit toggle overrides the width breakpoints: opening always yields
+    // a usable sidebar, so `toggle_sidebar` is never a silent no-op on a narrow
+    // terminal.
+    let sidebar_w: u16 = if !sidebar_open {
+        0
+    } else if width >= 150 {
         40
     } else if width >= 116 {
         34
     } else if width >= 84 {
         30
     } else {
-        0
+        30.min(width / 2)
     };
     let inspector_w: u16 = if !inspector_open || width < 116 {
         0
@@ -527,7 +624,7 @@ mod tests {
 
     #[test]
     fn wide_layout_gives_sidebar_and_inspector_their_full_width() {
-        let l = compute_session_layout(180, 48, true, false, 1);
+        let l = compute_session_layout(180, 48, true, true, false, 1);
         assert_eq!(l.sidebar_w, 40);
         assert_eq!(l.inspector_w, 42);
         assert_eq!(l.main_x, l.sidebar_w);
@@ -540,43 +637,60 @@ mod tests {
 
     #[test]
     fn narrow_terminals_collapse_the_inspector() {
-        let l = compute_session_layout(100, 40, true, false, 1);
+        let l = compute_session_layout(100, 40, true, true, false, 1);
         assert_eq!(l.inspector_w, 0);
         assert_eq!(l.main_x, l.sidebar_w);
         assert_eq!(l.sidebar_w, 30);
     }
 
     #[test]
-    fn very_narrow_terminals_collapse_the_sidebar_too() {
-        let l = compute_session_layout(70, 40, true, false, 1);
-        assert_eq!(l.sidebar_w, 0);
+    fn an_open_sidebar_stays_usable_on_a_very_narrow_terminal() {
+        // Below the 84-column breakpoint the sidebar used to vanish. An explicit
+        // `toggle_sidebar` now keeps it at a workable width so the binding is
+        // never a silent no-op.
+        let l = compute_session_layout(70, 40, true, true, false, 1);
+        assert_eq!(l.sidebar_w, 30);
         assert_eq!(l.inspector_w, 0);
-        assert_eq!(l.main_w, 70);
+        assert_eq!(l.main_w, 40);
+
+        // Narrower still: never more than half the terminal.
+        let tiny = compute_session_layout(20, 40, true, true, false, 1);
+        assert_eq!(tiny.sidebar_w, 10);
+        assert!(tiny.main_w > 0);
+    }
+
+    #[test]
+    fn closing_the_sidebar_gives_its_width_to_the_main_pane() {
+        let open = compute_session_layout(180, 48, true, true, false, 1);
+        let closed = compute_session_layout(180, 48, true, false, false, 1);
+        assert_eq!(closed.sidebar_w, 0);
+        assert_eq!(closed.main_x, 0);
+        assert_eq!(closed.main_w, open.main_w + open.sidebar_w);
     }
 
     #[test]
     fn closing_the_inspector_gives_its_width_to_the_main_pane() {
-        let open = compute_session_layout(180, 48, true, false, 1);
-        let closed = compute_session_layout(180, 48, false, false, 1);
+        let open = compute_session_layout(180, 48, true, true, false, 1);
+        let closed = compute_session_layout(180, 48, false, true, false, 1);
         assert_eq!(closed.inspector_w, 0);
         assert_eq!(closed.main_w, open.main_w + open.inspector_w);
     }
 
     #[test]
     fn the_context_row_adds_exactly_one_prompt_row() {
-        let without = compute_session_layout(180, 48, true, false, 1);
-        let with = compute_session_layout(180, 48, true, true, 1);
+        let without = compute_session_layout(180, 48, true, true, false, 1);
+        let with = compute_session_layout(180, 48, true, true, true, 1);
         assert_eq!(with.prompt_h, without.prompt_h + 1);
     }
 
     #[test]
     fn multiline_prompts_grow_the_composer_up_to_the_cap() {
-        let one = compute_session_layout(180, 48, true, false, 1);
-        let three = compute_session_layout(180, 48, true, false, 3);
+        let one = compute_session_layout(180, 48, true, true, false, 1);
+        let three = compute_session_layout(180, 48, true, true, false, 3);
         assert_eq!(three.prompt_h, one.prompt_h + 2);
 
         // Capped at half the workspace.
-        let many = compute_session_layout(180, 48, true, false, 40);
+        let many = compute_session_layout(180, 48, true, true, false, 40);
         assert!(many.prompt_h <= many.workspace_h / 2);
     }
 
@@ -608,10 +722,13 @@ mod tests {
     fn layout_maths_survive_pathological_sizes() {
         for w in [0u16, 1, 2, 3, 8, 20, 70, 84, 100, 116, 150, 240] {
             for h in [0u16, 1, 2, 3, 8, 12, 16, 20, 24, 48] {
-                for inspector in [true, false] {
+                for (inspector, sidebar) in
+                    [(true, true), (true, false), (false, true), (false, false)]
+                {
                     for context in [true, false] {
                         for lines in [0u16, 1, 3, 40] {
-                            let l = compute_session_layout(w, h, inspector, context, lines);
+                            let l =
+                                compute_session_layout(w, h, inspector, sidebar, context, lines);
                             // Panes must tile the width exactly and stay inside
                             // the terminal.
                             assert_eq!(l.sidebar_w + l.main_w + l.inspector_w, w);
@@ -626,12 +743,14 @@ mod tests {
     }
 
     #[test]
-    fn reset_preserves_the_inspector_preference() {
+    fn reset_preserves_the_pane_visibility_preferences() {
         let mut s = State::new();
         s.inspector_open = false;
+        s.sidebar_open = false;
         s.scroll = 12;
         s.reset();
         assert!(!s.inspector_open, "inspector visibility is a user preference");
+        assert!(!s.sidebar_open, "sidebar visibility is a user preference");
         assert_eq!(s.scroll, 0);
         assert_eq!(s.mode, Mode::Insert);
         assert_eq!(s.focus, Focus::Prompt);

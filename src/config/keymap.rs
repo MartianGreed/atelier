@@ -18,8 +18,8 @@ pub enum Action {
     // new_session
     NextBlock,
     PrevBlock,
-    CycleModel,
-    CycleModelBack,
+    CycleAgent,
+    CycleAgentBack,
     Submit,
     Cancel,
     // session
@@ -31,6 +31,7 @@ pub enum Action {
     NextSession,
     PrevSession,
     ToggleInspector,
+    ToggleSidebar,
     FocusPrompt,
     FocusTimeline,
     FocusSidebar,
@@ -57,8 +58,8 @@ impl Action {
             OpenItem => "open_item",
             NextBlock => "next_block",
             PrevBlock => "prev_block",
-            CycleModel => "cycle_model",
-            CycleModelBack => "cycle_model_back",
+            CycleAgent => "cycle_agent",
+            CycleAgentBack => "cycle_agent_back",
             Submit => "submit",
             Cancel => "cancel",
             EnterInsert => "enter_insert",
@@ -69,6 +70,7 @@ impl Action {
             NextSession => "next_session",
             PrevSession => "prev_session",
             ToggleInspector => "toggle_inspector",
+            ToggleSidebar => "toggle_sidebar",
             FocusPrompt => "focus_prompt",
             FocusTimeline => "focus_timeline",
             FocusSidebar => "focus_sidebar",
@@ -94,8 +96,12 @@ impl Action {
             "open_item" => OpenItem,
             "next_block" => NextBlock,
             "prev_block" => PrevBlock,
-            "cycle_model" => CycleModel,
-            "cycle_model_back" => CycleModelBack,
+            "cycle_agent" => CycleAgent,
+            "cycle_agent_back" => CycleAgentBack,
+            // The new-session picker chose a model before it chose an agent;
+            // configs written against that name keep working.
+            "cycle_model" => CycleAgent,
+            "cycle_model_back" => CycleAgentBack,
             "submit" => Submit,
             "cancel" => Cancel,
             "enter_insert" => EnterInsert,
@@ -106,6 +112,7 @@ impl Action {
             "next_session" => NextSession,
             "prev_session" => PrevSession,
             "toggle_inspector" => ToggleInspector,
+            "toggle_sidebar" => ToggleSidebar,
             "focus_prompt" => FocusPrompt,
             "focus_timeline" => FocusTimeline,
             "focus_sidebar" => FocusSidebar,
@@ -192,6 +199,12 @@ pub const SESSION_FALLBACK: &[StaticBinding] = &[
     Binding::stat(Code::Up, Mods::NONE, Action::PrevSession, "up"),
     Binding::stat(Code::Char('u'), Mods::ctrl(), Action::ScrollUp, "ctrl+u"),
     Binding::stat(Code::Enter, Mods::NONE, Action::OpenItem, "enter"),
+    Binding::stat(
+        Code::Char('h'),
+        Mods::ctrl(),
+        Action::ToggleSidebar,
+        "ctrl+h",
+    ),
 ];
 
 pub fn fallback_bindings(scope: Scope) -> &'static [StaticBinding] {
@@ -319,10 +332,21 @@ mod tests {
 
     #[test]
     fn action_tags_round_trip() {
-        for tag in ["quit", "toggle_prompt_mode", "scroll_up", "cycle_model_back"] {
+        for tag in ["quit", "toggle_prompt_mode", "scroll_up", "cycle_agent_back"] {
             let a = Action::from_tag(tag).expect("known tag");
             assert_eq!(a.as_tag(), tag);
         }
+        // Legacy spellings still resolve, onto today's action.
+        assert_eq!(Action::from_tag("cycle_model"), Some(Action::CycleAgent));
+        assert_eq!(
+            Action::from_tag("cycle_model_back"),
+            Some(Action::CycleAgentBack)
+        );
+        assert_eq!(Action::ToggleSidebar.as_tag(), "toggle_sidebar");
+        assert_eq!(
+            Action::from_tag("toggle_sidebar"),
+            Some(Action::ToggleSidebar)
+        );
         assert!(Action::from_tag("nope").is_none());
     }
 

@@ -422,6 +422,7 @@ mod tests {
             started_at_ms: 0,
             updated_at_ms: 0,
             tokens: 0,
+            backend_session_id: String::new(),
             log: vec![],
         };
         for i in 0..30 {
@@ -516,6 +517,7 @@ mod tests {
             started_at_ms: 0,
             updated_at_ms: 0,
             tokens: 0,
+            backend_session_id: String::new(),
             log: vec![
                 LogEntry::new(1, LogKind::User, "ask"),
                 LogEntry::new(2, LogKind::Agent, "reply"),

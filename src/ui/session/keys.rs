@@ -141,7 +141,7 @@ fn handle_insert_key(state: &mut State, key: &Key, cfg: &Config, log: &[LogEntry
         return Outcome::None;
     }
 
-    // Ctrl-modified scroll bindings still work while typing.
+    // Ctrl-modified scroll and pane bindings still work while typing.
     if key.mods.ctrl {
         match cfg.lookup(Scope::Session, key) {
             Some(Action::ScrollDown) => {
@@ -151,6 +151,9 @@ fn handle_insert_key(state: &mut State, key: &Key, cfg: &Config, log: &[LogEntry
             Some(Action::ScrollUp) => {
                 state.scroll = state.scroll.saturating_add(TIMELINE_SCROLL_STEP);
                 return Outcome::None;
+            }
+            Some(Action::ToggleSidebar) => {
+                return handle_session_action(state, Action::ToggleSidebar);
             }
             _ => {}
         }
@@ -271,6 +274,11 @@ fn handle_sidebar_search_key(state: &mut State, key: &Key) -> Outcome {
 
 fn handle_normal_key(state: &mut State, key: &Key, cfg: &Config) -> Outcome {
     if state.sidebar_search_active {
+        // Ctrl chords are shortcuts, not query text — the sidebar toggle has to
+        // work from inside its own search box too.
+        if key.mods.ctrl && cfg.lookup(Scope::Session, key) == Some(Action::ToggleSidebar) {
+            return handle_session_action(state, Action::ToggleSidebar);
+        }
         return handle_sidebar_search_key(state, key);
     }
 
@@ -368,6 +376,24 @@ fn handle_session_action(state: &mut State, action: Action) -> Outcome {
         Action::NextSession => move_sidebar(state, 1),
         Action::PrevSession => move_sidebar(state, -1),
         Action::ToggleInspector => state.inspector_open = !state.inspector_open,
+        Action::ToggleSidebar => {
+            state.sidebar_open = !state.sidebar_open;
+            if state.sidebar_open {
+                // Opening lands you *in* the list, ready to pick an agent.
+                state.mode = Mode::Normal;
+                state.focus = Focus::Sidebar;
+            } else {
+                state.focus = Focus::Prompt;
+                // A hidden sidebar must not keep swallowing keys through the
+                // search branch of `handle_normal_key`. Dropping the query
+                // matches what escaping out of the search box does.
+                if state.sidebar_search_active {
+                    state.sidebar_search_active = false;
+                    state.sidebar_query.clear();
+                    state.sidebar_selected = 0;
+                }
+            }
+        }
         Action::FocusPrompt => state.focus = Focus::Prompt,
         Action::FocusTimeline => state.focus = Focus::Timeline,
         Action::FocusSidebar => state.focus = Focus::Sidebar,
@@ -419,6 +445,65 @@ mod tests {
         // The unmodified letters still type.
         type_ascii(&mut s, &cfg, "ud");
         assert_eq!(s.prompt.as_str(), "ud");
+    }
+
+    fn ctrl_h() -> Key {
+        Key::new(Code::Char('h'), Mods::ctrl())
+    }
+
+    #[test]
+    fn ctrl_h_toggles_the_sidebar_and_moves_focus_with_it() {
+        let cfg = cfg();
+        let mut s = State::new();
+        type_ascii(&mut s, &cfg, "draft");
+
+        // Closing from the composer leaves the draft alone.
+        assert_eq!(handle_key(&mut s, &ctrl_h(), &cfg), Outcome::None);
+        assert!(!s.sidebar_open);
+        assert_eq!(s.focus, Focus::Prompt);
+        assert_eq!(s.prompt.as_str(), "draft");
+
+        // Re-opening lands in the list, ready to pick an agent.
+        assert_eq!(handle_key(&mut s, &ctrl_h(), &cfg), Outcome::None);
+        assert!(s.sidebar_open);
+        assert_eq!(s.mode, Mode::Normal);
+        assert_eq!(s.focus, Focus::Sidebar);
+        assert_eq!(s.prompt.as_str(), "draft");
+
+        // And `enter` opens the selection without an intervening `s`.
+        assert_eq!(
+            handle_key(&mut s, &Key::new(Code::Enter, Mods::NONE), &cfg),
+            Outcome::SidebarActivate
+        );
+    }
+
+    #[test]
+    fn closing_the_sidebar_ends_its_search() {
+        let cfg = cfg();
+        let mut s = State::new();
+        handle_key(&mut s, &Key::new(Code::Escape, Mods::NONE), &cfg);
+        handle_key(&mut s, &Key::ch('/'), &cfg);
+        type_ascii(&mut s, &cfg, "auth");
+        assert!(s.sidebar_search_active);
+        assert_eq!(s.sidebar_query.as_str(), "auth");
+
+        handle_key(&mut s, &ctrl_h(), &cfg);
+        assert!(!s.sidebar_open);
+        assert!(!s.sidebar_search_active);
+        assert_eq!(s.sidebar_query.as_str(), "");
+        assert_eq!(s.focus, Focus::Prompt);
+    }
+
+    #[test]
+    fn ctrl_h_is_not_claimed_before_the_global_keymap() {
+        // The composer must disclaim it, or `Config::lookup` never sees it.
+        let mut s = State::new();
+        assert_eq!(s.mode, Mode::Insert);
+        assert_eq!(s.focus, Focus::Prompt);
+        assert!(!owns_key_before_global(&s, &ctrl_h()));
+
+        s.mode = Mode::Normal;
+        assert!(!owns_key_before_global(&s, &ctrl_h()));
     }
 
     #[test]

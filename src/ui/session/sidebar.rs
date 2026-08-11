@@ -202,6 +202,7 @@ mod tests {
             started_at_ms: 0,
             updated_at_ms: 0,
             tokens: 0,
+            backend_session_id: String::new(),
             log: Vec::new(),
         }
     }

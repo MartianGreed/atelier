@@ -587,13 +587,13 @@ keymap:
     #[test]
     fn shipped_default_config_parses_with_expected_counts() {
         // Pins the `atelier config check` output against a pristine HOME:
-        // "6 global, 8 dashboard, 6 new_session, 20 session bindings".
+        // "6 global, 8 dashboard, 6 new_session, 21 session bindings".
         // (A customized ~/.atelier/config.yaml naturally reports other counts.)
         let cfg = parse(DEFAULT_YAML).unwrap();
         assert_eq!(cfg.global.len(), 6);
         assert_eq!(cfg.dashboard.len(), 8);
         assert_eq!(cfg.new_session.len(), 6);
-        assert_eq!(cfg.session.len(), 20);
+        assert_eq!(cfg.session.len(), 21);
     }
 
     #[test]
@@ -630,6 +630,12 @@ keymap:
         assert_eq!(
             cfg.lookup(Scope::Session, &key('i')),
             Some(Action::ToggleInspector)
+        );
+        // Configs written before `toggle_sidebar` existed still get ctrl+h from
+        // the built-in fallbacks — the upgrade path for existing users.
+        assert_eq!(
+            cfg.lookup(Scope::Session, &Key::new(Code::Char('h'), Mods::ctrl())),
+            Some(Action::ToggleSidebar)
         );
     }
 
