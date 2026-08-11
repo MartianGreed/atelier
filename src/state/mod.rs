@@ -168,12 +168,37 @@ pub fn can_coalesce(left: &LogEntry, right: &LogEntry) -> bool {
         && right.attachments.is_empty()
 }
 
-/// Append `entry`, merging it into the tail when both are stream chunks.
+/// Does `entry` merely restate text the turn already streamed?
+///
+/// Backends stream a reply token by token and then repeat it whole in their
+/// terminal event — claude's `result`, and the same shape elsewhere. Rendering
+/// both prints the answer twice, so the summary is dropped in favour of the
+/// streamed text, which arrived first and is what the user watched appear.
+///
+/// Deliberately narrow: only a *non-streamed* agent entry is ever dropped, and
+/// only when the streamed tail already ends with it, so two genuinely distinct
+/// messages, tool lines and attachments are untouched.
+pub fn restates_streamed_text(last: &LogEntry, entry: &LogEntry) -> bool {
+    let repeated = entry.content.trim();
+    last.kind == LogKind::Agent
+        && entry.kind == LogKind::Agent
+        && last.meta == INLINE_STREAM_META
+        && entry.meta != INLINE_STREAM_META
+        && entry.attachments.is_empty()
+        && !repeated.is_empty()
+        && last.content.trim_end().ends_with(repeated)
+}
+
+/// Append `entry`, merging it into the tail when both are stream chunks and
+/// dropping it when it only repeats what was streamed.
 pub fn append_log_entry(log: &mut Vec<LogEntry>, entry: LogEntry) {
     if let Some(last) = log.last_mut() {
         if can_coalesce(last, &entry) {
             last.content.push_str(&entry.content);
             last.timestamp_ms = entry.timestamp_ms;
+            return;
+        }
+        if restates_streamed_text(last, &entry) {
             return;
         }
     }
@@ -314,6 +339,56 @@ mod tests {
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].content, "hello");
         assert_eq!(log[0].timestamp_ms, 2);
+    }
+
+    #[test]
+    fn a_summary_repeating_the_streamed_reply_is_dropped() {
+        // Streaming stays: the deltas render as they arrive. What must not
+        // happen is the terminal event reprinting the whole answer under them.
+        let mut log = Vec::new();
+        for (t, chunk) in [(1, "I'm here — what would "), (2, "you like me to work on?")] {
+            append_log_entry(
+                &mut log,
+                LogEntry::new(t, LogKind::Agent, chunk).with_meta(INLINE_STREAM_META),
+            );
+        }
+        append_log_entry(
+            &mut log,
+            LogEntry::new(3, LogKind::Agent, "I'm here — what would you like me to work on?"),
+        );
+        assert_eq!(log.len(), 1, "the reply printed twice: {log:#?}");
+        assert_eq!(log[0].content, "I'm here — what would you like me to work on?");
+
+        // Surrounding whitespace differences still count as a repeat.
+        append_log_entry(
+            &mut log,
+            LogEntry::new(4, LogKind::Agent, "  you like me to work on?\n").with_meta("error"),
+        );
+        assert_eq!(log.len(), 1);
+    }
+
+    #[test]
+    fn a_summary_that_says_something_new_is_kept() {
+        let mut log = Vec::new();
+        append_log_entry(
+            &mut log,
+            LogEntry::new(1, LogKind::Agent, "partial answer").with_meta(INLINE_STREAM_META),
+        );
+        // A real failure reason is not a repeat, so it survives.
+        append_log_entry(
+            &mut log,
+            LogEntry::new(2, LogKind::Agent, "Credit balance is too low").with_meta("error"),
+        );
+        assert_eq!(log.len(), 2);
+
+        // Neither is a tool line that happens to echo the text...
+        append_log_entry(&mut log, LogEntry::new(3, LogKind::Tool, "partial answer"));
+        // ...nor two identical streamed runs separated by one.
+        append_log_entry(
+            &mut log,
+            LogEntry::new(4, LogKind::Agent, "partial answer").with_meta(INLINE_STREAM_META),
+        );
+        assert_eq!(log.len(), 4);
     }
 
     #[test]

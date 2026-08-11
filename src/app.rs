@@ -109,7 +109,10 @@ pub struct App {
 impl App {
     pub fn new(cfg: Config, store: Arc<JsonStore>) -> Self {
         let mk = |kind: cli::Kind, rt: &crate::config::AgentRuntime| {
-            Arc::new(cli::Adapter::new(kind, rt.bin.clone(), rt.args.clone()))
+            Arc::new(
+                cli::Adapter::new(kind, rt.bin.clone(), rt.args.clone())
+                    .with_unset_env(rt.unset_env_for(kind.default_unset_env())),
+            )
         };
         let claude = mk(cli::Kind::Claude, &cfg.agents.claude);
         let codex = mk(cli::Kind::Codex, &cfg.agents.codex);

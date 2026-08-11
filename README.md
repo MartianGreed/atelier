@@ -135,7 +135,10 @@ agents:
   claude:
     bin: claude                # override the binary or add extra args
     args: []
-  # codex / opencode / pi take the same bin + args shape
+    auth: login                # login → clear ANTHROPIC_API_KEY so the session
+                               # uses your claude.ai login, as the CLI does on
+                               # its own; environment → pass keys through
+  # codex / opencode / pi take the same bin + args + auth shape
 
 keymap:
   # Modifiers ctrl/alt/shift joined with '+'. Named keys: enter, esc, space,

@@ -41,6 +41,14 @@ struct Signal {
     wake: Condvar,
     /// Paired with `wake`; the boolean is "there is work pending".
     pending: Mutex<bool>,
+    /// Held for a whole flush — snapshot *and* I/O.
+    ///
+    /// A flush takes its snapshot under the data lock and writes outside it, so
+    /// two overlapping flushes would race to `rename` the same file and the
+    /// older snapshot could land last: `flush_now` would report success while
+    /// the writer thread quietly restored the previous state over it, losing
+    /// whatever the caller had just recorded.
+    writing: Mutex<()>,
 }
 
 pub struct JsonStore {
@@ -104,7 +112,7 @@ impl JsonStore {
 
     /// Write every pending change synchronously. Used at shutdown and in tests.
     pub fn flush_now(&self) -> Result<()> {
-        flush(&self.base_dir, &self.inner)
+        flush(&self.base_dir, &self.inner, &self.signal)
     }
 
     /// In-place model update. Mutating under the store lock (rather than
@@ -336,7 +344,7 @@ fn spawn_writer(base: PathBuf, inner: Arc<Mutex<Inner>>, signal: Arc<Signal>) ->
                     .unwrap();
                 *pending = false;
             }
-            if let Err(e) = flush(&base, &inner) {
+            if let Err(e) = flush(&base, &inner, &signal) {
                 tracing::warn!("state flush failed: {e}");
             }
             if signal.stop.load(Ordering::Acquire) {
@@ -346,8 +354,13 @@ fn spawn_writer(base: PathBuf, inner: Arc<Mutex<Inner>>, signal: Arc<Signal>) ->
         .expect("spawn state writer")
 }
 
-fn flush(base: &Path, inner: &Arc<Mutex<Inner>>) -> Result<()> {
-    // Snapshot under the lock, do the I/O outside it.
+fn flush(base: &Path, inner: &Arc<Mutex<Inner>>, signal: &Signal) -> Result<()> {
+    // One flush at a time: a concurrent one would take its snapshot while this
+    // one is still writing, and the two renames would land in either order.
+    // Waiting here also means the loser re-snapshots afterwards, so it writes
+    // the newest state rather than the state it saw when it started waiting.
+    let _writing = signal.writing.lock().unwrap();
+    // Snapshot under the data lock, do the I/O outside it.
     let (to_write, to_remove) = {
         let mut guard = inner.lock().unwrap();
         let dirty: Vec<String> = guard.dirty.drain().collect();
@@ -580,6 +593,36 @@ mod tests {
     }
 
     #[test]
+    fn a_flush_is_never_overwritten_by_an_older_in_flight_one() {
+        // The background writer takes its snapshot under the data lock and
+        // writes outside it, so a `flush_now` racing a writer tick used to be
+        // able to land *first* and be overwritten by the older snapshot — the
+        // caller saw success while the session's `backend_session_id` and
+        // tokens quietly reverted. Each iteration below opens a store and
+        // mutates it while the writer's first tick is in flight; before the
+        // flush lock this failed on the first one.
+        for i in 0..50 {
+            let tmp = TempDir::new(&format!("flush-race-{i}"));
+            {
+                let store = JsonStore::open(tmp.path()).unwrap();
+                store
+                    .create_session(session("t1", "x", 0, SessionStatus::Running))
+                    .unwrap();
+                store.set_backend_session("t1", "019ff05e-8a82").unwrap();
+                store.add_tokens("t1", 1_998, false).unwrap();
+                store.flush_now().unwrap();
+            }
+            let reopened = JsonStore::open(tmp.path()).unwrap();
+            let s = reopened
+                .get_session("t1")
+                .unwrap()
+                .unwrap_or_else(|| panic!("iteration {i}: the session was never written"));
+            assert_eq!(s.backend_session_id, "019ff05e-8a82", "iteration {i}");
+            assert_eq!(s.tokens, 1_998, "iteration {i}");
+        }
+    }
+
+    #[test]
     fn a_backend_session_id_survives_a_reopen() {
         let tmp = TempDir::new("resume-persist");
         {
@@ -802,4 +845,5 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 }
+
 

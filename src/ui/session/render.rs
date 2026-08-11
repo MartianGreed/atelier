@@ -16,7 +16,7 @@ use super::{
     SessionLayout, State,
 };
 use crate::config::Config;
-use crate::state::{LogKind, Project, Session};
+use crate::state::{LogKind, Project, Session, INLINE_STREAM_META};
 use crate::theme::{Palette, Skin};
 use crate::ui::pane::Pane;
 use crate::ui::text::{clip_codepoints, width, width_of_all};
@@ -777,7 +777,9 @@ fn draw_entry(
                     0,
                 );
             }
-        } else if !entry.meta.is_empty() {
+        } else if !entry.meta.is_empty() && entry.meta != INLINE_STREAM_META {
+            // `stream_chunk` is the coalescing marker, not something the user
+            // needs told beside every streamed reply.
             let meta_fg = if is_error_timeline_entry(entry) {
                 p.err
             } else {

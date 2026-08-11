@@ -36,6 +36,18 @@ agents:
   claude:
     bin: claude
     args: []
+    # Which credentials the CLI authenticates with.
+    #   login       → clear the environment's auth variables (for claude, that
+    #                 is ANTHROPIC_API_KEY) so the session uses your claude.ai
+    #                 login, the way `claude` does when you run it yourself.
+    #                 Without this, a key left in the shell that launched
+    #                 atelier takes precedence and bills — or fails on — that
+    #                 account instead.
+    #   environment → pass the environment through untouched, keys and all.
+    auth: login
+    # Advanced: clear exactly these variables instead, whatever `auth` says.
+    # Useful for a gateway token no built-in policy knows about.
+    #unset_env: [ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN]
   codex:
     bin: codex
     args: []

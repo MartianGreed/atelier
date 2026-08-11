@@ -75,10 +75,37 @@ impl Default for Defaults {
     }
 }
 
+/// Which credentials an agent's CLI should authenticate with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Auth {
+    /// Clear the environment's auth variables so the CLI uses the login the
+    /// user made with it — what they get running the CLI themselves.
+    #[default]
+    Login,
+    /// Pass the environment through untouched, keys and all.
+    Environment,
+}
+
+impl Auth {
+    fn from_tag(name: &str) -> Option<Auth> {
+        Some(match name {
+            "login" => Auth::Login,
+            "environment" | "env" => Auth::Environment,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentRuntime {
     pub bin: String,
     pub args: Vec<String>,
+    /// `Login` clears the backend's own auth variables (see
+    /// `cli::Kind::default_unset_env`); `Environment` keeps them.
+    pub auth: Auth,
+    /// Advanced override: exactly which variables to clear, whatever `auth`
+    /// says. `None` leaves the choice to `auth`.
+    pub unset_env: Option<Vec<String>>,
 }
 
 impl AgentRuntime {
@@ -86,6 +113,19 @@ impl AgentRuntime {
         Self {
             bin: bin.into(),
             args: Vec::new(),
+            auth: Auth::default(),
+            unset_env: None,
+        }
+    }
+
+    /// The variables to clear before this agent runs, given its backend's
+    /// built-in policy. An explicit `unset_env` wins; otherwise `auth` decides
+    /// between the policy and nothing at all.
+    pub fn unset_env_for(&self, policy: &[&'static str]) -> Vec<String> {
+        match (&self.unset_env, self.auth) {
+            (Some(explicit), _) => explicit.clone(),
+            (None, Auth::Login) => policy.iter().map(|s| s.to_string()).collect(),
+            (None, Auth::Environment) => Vec::new(),
         }
     }
 }
@@ -383,6 +423,23 @@ fn apply_agent_runtime(runtime: &mut AgentRuntime, v: &Yaml<'_>) {
     if let Some(args) = v.as_mapping_get("args") {
         if let Some(list) = parse_string_list(args) {
             runtime.args = list;
+        }
+    }
+    if let Some(s) = get_str(v, "auth") {
+        // An unknown spelling keeps the default rather than silently
+        // authenticating some other way than the user asked for.
+        if let Some(auth) = Auth::from_tag(s.trim()) {
+            runtime.auth = auth;
+        } else {
+            tracing::warn!("config: unknown auth '{s}'; keeping {:?}", runtime.auth);
+        }
+    }
+    if let Some(node) = v.as_mapping_get("unset_env") {
+        // An explicit empty list is meaningful — it keeps every variable, which
+        // is how a user opts back into `ANTHROPIC_API_KEY` billing — so this
+        // stores `Some(vec![])` rather than falling back to the built-in list.
+        if let Some(list) = parse_string_list(node) {
+            runtime.unset_env = Some(list);
         }
     }
 }
@@ -704,6 +761,51 @@ keymap:
         assert_eq!(mapped.defaults.agent_model("nope"), None);
         // The map replaces the built-in scalar rather than stacking on it.
         assert_eq!(mapped.defaults.model, "");
+    }
+
+    #[test]
+    fn auth_defaults_to_the_cli_login_and_can_be_switched() {
+        const POLICY: &[&str] = &["ANTHROPIC_API_KEY"];
+
+        // Shipped default: the backend's own policy applies, so claude
+        // authenticates with the claude.ai login rather than a stray key.
+        let cfg = parse(DEFAULT_YAML).unwrap();
+        assert_eq!(cfg.agents.claude.auth, Auth::Login);
+        assert_eq!(cfg.agents.claude.unset_env_for(POLICY), ["ANTHROPIC_API_KEY"]);
+
+        // Opting into whatever the environment says.
+        let cfg = parse("agents:\n  claude:\n    auth: environment\n").unwrap();
+        assert_eq!(cfg.agents.claude.auth, Auth::Environment);
+        assert!(cfg.agents.claude.unset_env_for(POLICY).is_empty());
+
+        // A backend with no policy is unaffected either way.
+        assert!(cfg.agents.codex.unset_env_for(&[]).is_empty());
+
+        // An unknown spelling keeps the default rather than guessing.
+        let cfg = parse("agents:\n  claude:\n    auth: whatever\n").unwrap();
+        assert_eq!(cfg.agents.claude.auth, Auth::Login);
+    }
+
+    #[test]
+    fn an_explicit_unset_env_overrides_auth() {
+        const POLICY: &[&str] = &["ANTHROPIC_API_KEY"];
+
+        let cfg = parse(DEFAULT_YAML).unwrap();
+        assert_eq!(cfg.agents.claude.unset_env, None, "absent unless configured");
+
+        // A gateway user clears their token too, which no policy knows about.
+        let cfg = parse(
+            "agents:\n  claude:\n    unset_env: [ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.agents.claude.unset_env_for(POLICY),
+            ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+        );
+
+        // And an explicit empty list wins over `auth: login`.
+        let cfg = parse("agents:\n  claude:\n    auth: login\n    unset_env: []\n").unwrap();
+        assert!(cfg.agents.claude.unset_env_for(POLICY).is_empty());
     }
 
     #[test]

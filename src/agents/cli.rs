@@ -65,6 +65,22 @@ impl Kind {
         self.as_str()
     }
 
+    /// Environment variables cleared before the CLI runs, so it authenticates
+    /// the way it would when the user runs it themselves.
+    ///
+    /// `claude` prefers `ANTHROPIC_API_KEY` over the claude.ai login whenever
+    /// it is set, which is rarely what someone launching a session wants: the
+    /// key is usually left over from something else in the shell that launched
+    /// atelier, and its account may have no credit — the turn then dies with a
+    /// 400 the user never asked for. Anyone who does want key billing can put
+    /// the variable back with an empty `unset_env` in the config.
+    pub fn default_unset_env(self) -> &'static [&'static str] {
+        match self {
+            Kind::Claude => &["ANTHROPIC_API_KEY"],
+            _ => &[],
+        }
+    }
+
     /// Do partial-line chunks from this backend stream inline (concatenated
     /// with no separator) rather than as discrete lines?
     fn inline_chunks(self) -> bool {
@@ -124,6 +140,7 @@ pub struct Adapter {
     kind: Kind,
     bin: String,
     extra_args: Vec<String>,
+    unset_env: Vec<String>,
     active: ActiveTable,
 }
 
@@ -133,8 +150,20 @@ impl Adapter {
             kind,
             bin: bin.into(),
             extra_args,
+            unset_env: kind
+                .default_unset_env()
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             active: ActiveTable::default(),
         }
+    }
+
+    /// Replace the built-in [`Kind::default_unset_env`] policy, including with
+    /// an empty list to keep the whole environment.
+    pub fn with_unset_env(mut self, unset_env: Vec<String>) -> Self {
+        self.unset_env = unset_env;
+        self
     }
 }
 
@@ -168,6 +197,7 @@ impl Backend for Adapter {
             kind: self.kind,
             bin: self.bin.clone(),
             extra_args: self.extra_args.clone(),
+            unset_env: self.unset_env.clone(),
             session_id: session_id.to_string(),
             prompt: prompt.to_string(),
             model,
@@ -188,6 +218,7 @@ struct TurnCtx {
     kind: Kind,
     bin: String,
     extra_args: Vec<String>,
+    unset_env: Vec<String>,
     session_id: String,
     prompt: String,
     model: String,
@@ -210,7 +241,7 @@ fn worker_main(ctx: TurnCtx, tracker: ActiveTable) {
     );
     let argv = maybe_wrap_with_node_path(ctx.kind, argv);
 
-    let mut child = match spawn_child(&argv, ctx.cwd.as_deref()) {
+    let mut child = match spawn_child(&argv, ctx.cwd.as_deref(), &ctx.unset_env) {
         Ok(c) => c,
         Err(e) => {
             append_turn_failure(
@@ -295,13 +326,28 @@ fn worker_main(ctx: TurnCtx, tracker: ActiveTable) {
     }
 }
 
-fn spawn_child(argv: &[String], cwd: Option<&Path>) -> Result<Child> {
+fn spawn_child(argv: &[String], cwd: Option<&Path>, unset_env: &[String]) -> Result<Child> {
+    let (program, mut cmd) = build_command(argv, cwd, unset_env)?;
+    cmd.spawn()
+        .with_context(|| format!("spawning {program}"))
+}
+
+/// The turn's `Command`, separated from the spawn so its shape — the pipes and
+/// the cleared variables — is assertable without running anything.
+fn build_command(
+    argv: &[String],
+    cwd: Option<&Path>,
+    unset_env: &[String],
+) -> Result<(String, Command)> {
     let (program, args) = argv.split_first().context("empty argv")?;
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for var in unset_env {
+        cmd.env_remove(var);
+    }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -311,8 +357,7 @@ fn spawn_child(argv: &[String], cwd: Option<&Path>) -> Result<Child> {
         // Own process group, so cancellation can reach grandchildren.
         cmd.process_group(0);
     }
-    cmd.spawn()
-        .with_context(|| format!("spawning {program}"))
+    Ok((program.clone(), cmd))
 }
 
 /// SIGTERM the child's process group, then SIGKILL it if it lingers.
@@ -2097,6 +2142,37 @@ sleep 60"#,
             .find(|e| e.kind == LogKind::Agent)
             .expect("pwd output");
         assert_eq!(printed.content.trim(), target.to_string_lossy());
+    }
+
+    /// The variables a command clears, as `get_envs` reports them (a removal
+    /// is a `None` value). Read rather than mutating the process environment,
+    /// which would race with every other subprocess test in this suite.
+    fn cleared_by(unset_env: &[String]) -> Vec<String> {
+        let (_, cmd) = build_command(&args(&["agent", "x"]), None, unset_env).unwrap();
+        cmd.get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn the_claude_turn_runs_without_an_inherited_api_key() {
+        // `claude` prefers ANTHROPIC_API_KEY over the claude.ai login whenever
+        // it is set, so a key left in the shell that launched atelier silently
+        // rebills every turn — and dies with a 400 when that account is empty.
+        let claude = Adapter::new(Kind::Claude, "claude", vec![]);
+        assert_eq!(cleared_by(&claude.unset_env), ["ANTHROPIC_API_KEY"]);
+
+        // Other backends are left alone: their CLIs do not have this problem,
+        // and a key may be exactly how the user authenticates them.
+        for kind in [Kind::Codex, Kind::Opencode, Kind::Pi] {
+            let adapter = Adapter::new(kind, kind.default_bin(), vec![]);
+            assert!(cleared_by(&adapter.unset_env).is_empty(), "{kind:?}");
+        }
+
+        // And a user who wants key billing back can clear the policy.
+        let opted_in = Adapter::new(Kind::Claude, "claude", vec![]).with_unset_env(vec![]);
+        assert!(cleared_by(&opted_in.unset_env).is_empty());
     }
 
     #[test]

@@ -32,6 +32,11 @@ agents:
   claude:
     bin: claude
     args: []
+    # login (default) clears ANTHROPIC_API_KEY so the session uses your
+    # claude.ai login; environment passes the environment through as-is.
+    auth: login
+    # Advanced: clear exactly these instead, whatever `auth` says.
+    #unset_env: [ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN]
   codex:
     bin: codex
     args: []

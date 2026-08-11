@@ -391,8 +391,13 @@ impl LineHandler for AssistantToolUse {
     }
 }
 
-/// The terminal `result` line. Its text is a duplicate summary, so it stays
-/// dropped; what it uniquely carries is the turn's token usage.
+/// The terminal `result` line. On a successful turn its text is a duplicate
+/// summary, so it stays dropped; what it uniquely carries is the token usage.
+///
+/// When the turn *failed*, that text is the only account of why: an API refusal
+/// ("Credit balance is too low") is reported here, with the process still
+/// writing nothing to stderr, so dropping it leaves the user with a bare
+/// "claude exited with code 1".
 ///
 /// Claude's four counters are disjoint — cache reads are *not* included in
 /// `input_tokens` — so they sum.
@@ -402,19 +407,49 @@ impl LineHandler for ClaudeUsage {
         if !ctx.is("result") {
             return None;
         }
-        let Some(usage) = ctx.obj.get("usage") else {
-            return Some(Ok(Outcome::dropped()));
+        let mut outcome = match ctx.obj.get("usage") {
+            Some(usage) => usage_fact(sum_tokens(
+                usage,
+                &[
+                    "input_tokens",
+                    "cache_creation_input_tokens",
+                    "cache_read_input_tokens",
+                    "output_tokens",
+                ],
+            )),
+            None => Outcome::dropped(),
         };
-        Some(Ok(usage_fact(sum_tokens(
-            usage,
-            &[
-                "input_tokens",
-                "cache_creation_input_tokens",
-                "cache_read_input_tokens",
-                "output_tokens",
-            ],
-        ))))
+        if let Some(text) = result_error_text(ctx.obj) {
+            outcome.events.push(StreamEvent::new(LogKind::Agent, text, "error"));
+        }
+        Some(Ok(outcome))
     }
+}
+
+/// The failure reason a `result` line carries, if it reports one.
+///
+/// `subtype` is an unreliable signal — a 400 still arrives as
+/// `"subtype":"success"` — so `is_error` decides, with a numeric
+/// `api_error_status` as the fallback. A *successful* turn carries
+/// `"api_error_status": null`, so presence alone would mark every reply an
+/// error; the status only counts when it is a real number.
+fn result_error_text(root: &Object) -> Option<String> {
+    let status = root.get("api_error_status").and_then(Value::as_u64);
+    let failed = root.get("is_error").and_then(Value::as_bool).unwrap_or(false) || status.is_some();
+    if !failed {
+        return None;
+    }
+    let reason = root
+        .get("result")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Some(match (reason, status) {
+        (Some(reason), Some(status)) => format!("{reason} (HTTP {status})"),
+        (Some(reason), None) => reason.to_string(),
+        (None, Some(status)) => format!("the API returned HTTP {status}"),
+        (None, None) => "the turn ended in an error".to_string(),
+    })
 }
 
 /// Envelope and lifecycle events, kept out of the timeline.
@@ -1215,6 +1250,39 @@ mod tests {
         assert_eq!(tokens(StructuredMode::Claude, line), Some(120));
         // Its text duplicates the streamed deltas and must not reach the log.
         assert!(claude(line).is_none());
+    }
+
+    #[test]
+    fn a_failed_claude_result_surfaces_why_the_turn_died() {
+        // Verbatim from a real failing turn (trimmed): the CLI exits 1, writes
+        // only an unrelated connectors warning to stderr, and reports the
+        // actual cause here — while still calling itself `"success"`.
+        let line = r#"{"type":"result","subtype":"success","is_error":true,"result":"Credit balance is too low","api_error_status":400,"terminal_reason":"api_error","usage":{"input_tokens":4,"output_tokens":0}}"#;
+        let event = claude(line).expect("the failure reaches the timeline");
+        assert_eq!(event.text, "Credit balance is too low (HTTP 400)");
+        assert_eq!(event.meta, "error");
+        // Usage from the failed turn is still recorded.
+        assert_eq!(tokens(StructuredMode::Claude, line), Some(4));
+    }
+
+    #[test]
+    fn a_successful_result_stays_out_of_the_timeline() {
+        // Verbatim from a successful turn: `api_error_status` is *present* and
+        // null, so testing for the key rather than a number marked every reply
+        // an error — and reprinted the whole answer under it.
+        let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"I'm here — what would you like me to work on?","api_error_status":null,"usage":{"input_tokens":4}}"#;
+        assert!(claude(line).is_none(), "a successful reply must not repeat");
+        assert_eq!(tokens(StructuredMode::Claude, line), Some(4));
+    }
+
+    #[test]
+    fn a_result_error_without_a_reason_still_says_something() {
+        let event = claude(r#"{"type":"result","is_error":true}"#).expect("an event");
+        assert_eq!(event.text, "the turn ended in an error");
+        let event = claude(r#"{"type":"result","api_error_status":529}"#).expect("an event");
+        assert_eq!(event.text, "the API returned HTTP 529");
+        // And a plain success stays out of the timeline.
+        assert!(claude(r#"{"type":"result","is_error":false,"result":"ok"}"#).is_none());
     }
 
     #[test]
