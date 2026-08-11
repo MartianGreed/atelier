@@ -73,12 +73,10 @@ pub enum SubmitOutcome {
 pub struct State {
     pub focused: Block,
     pub selected_agent: u8,
-    /// The model a submitted session starts on — from `defaults.model`, or
-    /// inherited when prefilling from a session — together with the agent it
-    /// belongs to. It applies only while that agent is the one picked; models
-    /// are not portable between backends.
-    pub model: String,
-    pub model_agent: u8,
+    /// The model a submitted session starts on, per agent, indexed like
+    /// [`AGENTS`]. Models are not portable between backends, so each agent
+    /// carries its own; an empty entry means "whatever that CLI defaults to".
+    pub agent_models: [String; AGENTS.len()],
     pub project: TextBuf,
     pub task: TextBuf,
 }
@@ -94,15 +92,14 @@ impl State {
         Self {
             focused: Block::Project,
             selected_agent: 0,
-            model: String::new(),
-            model_agent: 0,
+            agent_models: Default::default(),
             project: TextBuf::new(),
             task: TextBuf::new(),
         }
     }
 
-    /// Clears the form fields. The model pair survives: it is config state, not
-    /// something the user typed here.
+    /// Clears the form fields. The per-agent models survive: they are config
+    /// state, not something the user typed here.
     pub fn reset(&mut self) {
         self.project.clear();
         self.task.clear();
@@ -112,10 +109,20 @@ impl State {
 
     pub fn apply_defaults(&mut self, cfg: &Config) {
         self.selected_agent = default_agent_index(&cfg.agents.default);
-        self.model = cfg.defaults.model.clone();
-        // An id we don't recognize is assumed to be a custom one for the
-        // configured default agent, which is the only agent it can be for.
-        self.model_agent = catalog_agent_index(&cfg.defaults.model).unwrap_or(self.selected_agent);
+        // The scalar form of `defaults.model` names one model, so it applies to
+        // whichever agent's catalog lists it. An id no catalog knows is assumed
+        // to be a custom one for the configured default agent — the only agent
+        // it could have been written for.
+        let scalar_agent = catalog_agent_index(&cfg.defaults.model).unwrap_or(self.selected_agent);
+        for (i, agent) in AGENTS.iter().enumerate() {
+            self.agent_models[i] = match cfg.defaults.agent_model(agent.id) {
+                Some(model) => model.to_string(),
+                None if !cfg.defaults.model.is_empty() && scalar_agent as usize == i => {
+                    cfg.defaults.model.clone()
+                }
+                None => String::new(),
+            };
+        }
     }
 
     pub fn reset_with_defaults(&mut self, cfg: &Config) {
@@ -135,26 +142,22 @@ impl State {
             // it, so an unrecognized backend carries neither.
             Some(i) => {
                 self.selected_agent = i;
-                self.model = session.model.clone();
-                self.model_agent = i;
+                self.agent_models[i as usize] = session.model.clone();
             }
-            None => {
-                self.selected_agent = 0;
-                self.model.clear();
-            }
+            None => self.selected_agent = 0,
         }
         self.focused = Block::Task;
     }
 
-    /// The model id the submitted session starts on. The carried model applies
-    /// only to its own agent; otherwise the agent id stands in, which every
-    /// backend's argv builder reads as "the CLI's own default".
+    /// The model id the submitted session starts on. With nothing configured
+    /// for the picked agent the agent id stands in, which every backend's argv
+    /// builder reads as "the CLI's own default".
     fn initial_model(&self) -> String {
-        let agent = AGENTS[self.selected_agent as usize].id;
-        if self.model_agent == self.selected_agent && !self.model.is_empty() {
-            self.model.clone()
+        let i = self.selected_agent as usize;
+        if self.agent_models[i].is_empty() {
+            AGENTS[i].id.to_string()
         } else {
-            agent.to_string()
+            self.agent_models[i].clone()
         }
     }
 }
@@ -727,6 +730,25 @@ mod tests {
         let mut s = State::new();
         s.apply_defaults(&cfg);
         assert_eq!(s.initial_model(), "claude-custom-1");
+    }
+
+    #[test]
+    fn a_per_agent_default_map_gives_every_agent_its_own_model() {
+        let cfg = crate::config::parse(
+            "defaults:\n  model:\n    claude: fable\n    codex: gpt-5.6-terra\n\
+             agents:\n  default: codex\n",
+        )
+        .unwrap();
+        let mut s = State::new();
+        s.apply_defaults(&cfg);
+        assert_eq!(AGENTS[s.selected_agent as usize].id, "codex");
+        assert_eq!(s.initial_model(), "gpt-5.6-terra");
+
+        s.selected_agent = default_agent_index("claude");
+        assert_eq!(s.initial_model(), "fable");
+        // Agents the map skips keep their CLI's own default.
+        s.selected_agent = default_agent_index("pi");
+        assert_eq!(s.initial_model(), "pi");
     }
 
     #[test]

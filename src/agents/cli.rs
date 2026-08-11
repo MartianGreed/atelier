@@ -25,6 +25,7 @@ use anyhow::{Context, Result};
 use super::parse::{parse_stream_json_with_facts, StructuredMode, TurnFact};
 use super::{append_agent_line, append_turn_failure, Backend};
 use crate::state::{LogKind, StateProvider, INLINE_STREAM_META};
+use crate::ui::session::ModelOption;
 use crate::ui::text::{trim_ascii_ws, trim_ascii_ws_end};
 
 /// How long a cancelled child gets to exit on SIGTERM before SIGKILL.
@@ -620,7 +621,9 @@ impl ArgvLink for Model {
         }
         match spec.kind {
             Kind::Claude => argv.push(format!("--model={}", claude_model_arg(model))),
-            Kind::Codex => {
+            // Both spell it `-m`/`--model`, and opencode documents its value as
+            // `provider/model` — exactly what `opencode models` prints.
+            Kind::Codex | Kind::Opencode => {
                 if !spec.has_any(&["-m"]) {
                     argv.push("--model".into());
                     argv.push(model.to_string());
@@ -632,9 +635,6 @@ impl ArgvLink for Model {
                 argv.push("--model".into());
                 argv.push(model.to_string());
             }
-            // opencode wants `--model provider/model`; no catalog is wired
-            // for it yet, so its placeholder id never reaches this branch.
-            Kind::Opencode => {}
         }
     }
 }
@@ -661,28 +661,216 @@ fn claude_model_arg(model: &str) -> &str {
     }
 }
 
-/// Ask the pi CLI for its model catalog. Blocking, so callers should cache;
-/// the table looks like `provider  model  context  max-out  thinking  images`.
-pub fn list_pi_models(bin: &str) -> Result<Vec<crate::ui::session::ModelOption>> {
-    let argv = maybe_wrap_with_node_path(
-        Kind::Pi,
-        vec![bin.to_string(), "--list-models".to_string()],
-    );
+// ─── model catalog ────────────────────────────────────────────────────────
+
+/// Where a backend's `/model` rows come from.
+///
+/// First-claim-wins like [`ResumeStrategy`], and for the same reason: the CLIs
+/// that can enumerate their models stay separable from the ones that cannot.
+/// `NoCatalog` is the terminal link, so a backend with no listing command falls
+/// through to the built-in table instead of being handed a subcommand its CLI
+/// would reject.
+trait ModelCatalog: Sync {
+    fn claims(&self, kind: Kind) -> bool;
+
+    /// The arguments after the bin. Empty means this CLI cannot list its
+    /// models, and no subprocess is spawned at all.
+    fn list_args(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Rows from the listing command's stdout. Never called when `list_args`
+    /// is empty. Output we cannot read yields no rows rather than an error:
+    /// to the user that is the same state as a backend with no catalog.
+    fn parse(&self, _stdout: &str) -> Vec<ModelOption> {
+        Vec::new()
+    }
+}
+
+static CATALOG_CHAIN: &[&dyn ModelCatalog] = &[
+    &ClaudeCatalog,
+    &CodexCatalog,
+    &OpencodeCatalog,
+    &PiCatalog,
+    &NoCatalog,
+];
+
+fn model_catalog(kind: Kind) -> &'static dyn ModelCatalog {
+    CATALOG_CHAIN
+        .iter()
+        .copied()
+        .find(|c| c.claims(kind))
+        .expect("NoCatalog terminates the chain")
+}
+
+/// claude cannot enumerate its models: `--list-models` is an unknown option and
+/// there is no `models` subcommand. `--model` takes the tier aliases, which is
+/// exactly what the built-in table stores, so that curated list stands in.
+struct ClaudeCatalog;
+impl ModelCatalog for ClaudeCatalog {
+    fn claims(&self, kind: Kind) -> bool {
+        kind == Kind::Claude
+    }
+}
+
+/// `codex debug models` prints `{"models":[…]}`.
+struct CodexCatalog;
+impl ModelCatalog for CodexCatalog {
+    fn claims(&self, kind: Kind) -> bool {
+        kind == Kind::Codex
+    }
+    fn list_args(&self) -> &'static [&'static str] {
+        &["debug", "models"]
+    }
+    fn parse(&self, stdout: &str) -> Vec<ModelOption> {
+        parse_codex_models(stdout)
+    }
+}
+
+/// `opencode models` prints one `provider/model` per line.
+struct OpencodeCatalog;
+impl ModelCatalog for OpencodeCatalog {
+    fn claims(&self, kind: Kind) -> bool {
+        kind == Kind::Opencode
+    }
+    fn list_args(&self) -> &'static [&'static str] {
+        &["models"]
+    }
+    fn parse(&self, stdout: &str) -> Vec<ModelOption> {
+        parse_opencode_models(stdout)
+    }
+}
+
+/// `pi --list-models` prints a table with a header row.
+struct PiCatalog;
+impl ModelCatalog for PiCatalog {
+    fn claims(&self, kind: Kind) -> bool {
+        kind == Kind::Pi
+    }
+    fn list_args(&self) -> &'static [&'static str] {
+        &["--list-models"]
+    }
+    fn parse(&self, stdout: &str) -> Vec<ModelOption> {
+        parse_pi_models(stdout)
+    }
+}
+
+/// Terminal link: a backend with no catalog, which the picker already renders
+/// as "No models for backend 'x'".
+struct NoCatalog;
+impl ModelCatalog for NoCatalog {
+    fn claims(&self, _kind: Kind) -> bool {
+        true
+    }
+}
+
+/// Ask a backend's CLI for its model catalog.
+///
+/// Blocking (~0.3s codex, ~0.7s opencode and pi), so callers fetch off the UI
+/// thread and cache. `Ok(vec![])` means there is no live catalog — either the
+/// CLI has no listing command or it listed nothing — and the caller falls back
+/// to the built-in table.
+///
+/// Only the bin is used: the configured per-agent `args` are turn flags, and a
+/// listing subcommand would reject them.
+pub fn list_models(kind: Kind, bin: &str) -> Result<Vec<ModelOption>> {
+    let catalog = model_catalog(kind);
+    let list_args = catalog.list_args();
+    if list_args.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut argv = vec![bin.to_string()];
+    argv.extend(list_args.iter().map(|s| s.to_string()));
+    let argv = maybe_wrap_with_node_path(kind, argv);
     let (program, args) = argv.split_first().context("empty argv")?;
     let output = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .with_context(|| format!("running {bin} --list-models"))?;
+        .with_context(|| format!("running {bin} {}", list_args.join(" ")))?;
     if !output.status.success() {
         anyhow::bail!(
-            "{bin} --list-models failed: {}",
+            "{bin} {} failed: {}",
+            list_args.join(" "),
             tail_text(&output.stderr)
         );
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(catalog.parse(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// codex's catalog, in the order its own UI offers it.
+fn parse_codex_models(stdout: &str) -> Vec<ModelOption> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(stdout) else {
+        return Vec::new();
+    };
+    let Some(list) = root.get("models").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<(i64, ModelOption)> = list
+        .iter()
+        // Absent visibility counts as listed; only an explicit "hide" drops a
+        // model, so a new visibility value never empties the picker.
+        .filter(|m| m.get("visibility").and_then(|v| v.as_str()).unwrap_or("list") != "hide")
+        .filter_map(|m| {
+            let slug = m.get("slug")?.as_str()?;
+            if slug.is_empty() {
+                return None;
+            }
+            let label = m
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(slug);
+            let description = m
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            // Unprioritized entries sort last rather than first.
+            let priority = m.get("priority").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
+            Some((
+                priority,
+                ModelOption {
+                    id: slug.to_string(),
+                    label: label.to_string(),
+                    description: description.to_string(),
+                },
+            ))
+        })
+        .collect();
+    // Stable, so equal priorities keep the order the CLI printed them in.
+    rows.sort_by_key(|(priority, _)| *priority);
+    rows.into_iter().map(|(_, m)| m).collect()
+}
+
+/// opencode's catalog: one bare `provider/model` token per line.
+fn parse_opencode_models(stdout: &str) -> Vec<ModelOption> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let line = trim_ascii_ws(line);
+            // Every catalog row is a single token; anything carrying whitespace
+            // is a banner or a warning, not a model.
+            if line.is_empty() || line.contains(char::is_whitespace) {
+                return None;
+            }
+            // First slash only: a few ids nest a second one.
+            let (provider, model) = line.split_once('/')?;
+            if provider.is_empty() || model.is_empty() {
+                return None;
+            }
+            Some(ModelOption {
+                id: line.to_string(),
+                label: model.to_string(),
+                description: provider.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// pi's catalog: `provider  model  context  max-out  thinking  images`.
+fn parse_pi_models(stdout: &str) -> Vec<ModelOption> {
     let mut models = Vec::new();
-    for line in text.lines() {
+    for line in stdout.lines() {
         let mut cols = line.split_whitespace();
         let (Some(provider), Some(model)) = (cols.next(), cols.next()) else {
             continue;
@@ -698,13 +886,13 @@ pub fn list_pi_models(bin: &str) -> Result<Vec<crate::ui::session::ModelOption>>
         } else {
             format!("{provider} · {context} ctx · {max_out} out")
         };
-        models.push(crate::ui::session::ModelOption {
+        models.push(ModelOption {
             id: format!("{provider}/{model}"),
             label: model.to_string(),
             description,
         });
     }
-    Ok(models)
+    models
 }
 
 fn has_any(args: &[String], needles: &[&str]) -> bool {
@@ -1075,6 +1263,14 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_opencode_model_is_passed_as_provider_slash_id() {
+        let argv = build_argv(Kind::Opencode, "opencode", &[], "anthropic/claude-opus-4-8", None, "x");
+        let pos = argv.iter().position(|a| a == "--model").expect("--model");
+        assert_eq!(argv[pos + 1], "anthropic/claude-opus-4-8");
+        assert_eq!(argv.last().unwrap(), "x");
+    }
+
+    #[test]
     fn a_picked_pi_model_is_passed_as_provider_slash_id() {
         let argv = build_argv(Kind::Pi, "pi", &[], "anthropic/claude-fable-5", None, "x");
         let pos = argv.iter().position(|a| a == "--model").expect("--model");
@@ -1082,24 +1278,171 @@ mod tests {
         assert_eq!(argv.last().unwrap(), "x");
     }
 
+    // ── model catalogs ────────────────────────────────────────────────────
+
+    const PI_TABLE: &str = "\
+provider      model                       context  max-out  thinking  images
+anthropic     claude-fable-5              1M       128K     yes       yes
+openai        gpt-5-codex                 400K     128K     yes       yes
+";
+
+    /// Trimmed to the fields the parser reads; the real payload is ~350KB.
+    const CODEX_JSON: &str = r#"{"models":[
+        {"slug":"gpt-5.4","display_name":"GPT-5.4","description":"Everyday coding.","visibility":"list","priority":16},
+        {"slug":"gpt-5.6-sol","display_name":"GPT-5.6-Sol","description":"Frontier.","visibility":"list","priority":1},
+        {"slug":"gpt-5.6-sol-wm","display_name":"Work Mode","visibility":"hide","priority":1},
+        {"slug":"gpt-5.4-mini","priority":23},
+        {"slug":"gpt-legacy"}
+    ]}"#;
+
     #[test]
-    fn pi_model_listing_parses_the_catalog_table() {
-        let fx = Fixture::new("list-models");
-        let bin = fx.script(
-            "printf '%s\\n' \
-'provider      model                       context  max-out  thinking  images' \
-'anthropic     claude-fable-5              1M       128K     yes       yes' \
-'openai        gpt-5-codex                 400K     128K     yes       yes'",
+    fn codex_json_keeps_listed_models_in_priority_order() {
+        let models = parse_codex_models(CODEX_JSON);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        // Sorted by priority, the hidden entry dropped, and the unprioritized
+        // one last rather than first.
+        assert_eq!(
+            ids,
+            ["gpt-5.6-sol", "gpt-5.4", "gpt-5.4-mini", "gpt-legacy"]
         );
-        let models = list_pi_models(&bin).unwrap();
+        assert_eq!(models[0].label, "GPT-5.6-Sol");
+        assert_eq!(models[0].description, "Frontier.");
+        // No display_name: the slug stands in, and a missing description is empty.
+        assert_eq!(models[2].label, "gpt-5.4-mini");
+        assert_eq!(models[2].description, "");
+    }
+
+    #[test]
+    fn malformed_codex_json_yields_no_models_rather_than_panicking() {
+        for junk in [
+            "",
+            "not json",
+            "{}",
+            r#"{"models":{}}"#,
+            r#"{"models":[{},{"slug":""},{"slug":5}]}"#,
+        ] {
+            assert!(parse_codex_models(junk).is_empty(), "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn opencode_lines_split_the_provider_from_the_model() {
+        let models = parse_opencode_models(
+            "\nopencode/claude-fable-5\n  anthropic/claude-opus-4-8  \nopenrouter/anthropic/x\n\
+             a banner line with spaces\nnoslash\n/leading\ntrailing/\n",
+        );
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "opencode/claude-fable-5",
+                "anthropic/claude-opus-4-8",
+                "openrouter/anthropic/x"
+            ]
+        );
+        assert_eq!(models[0].label, "claude-fable-5");
+        assert_eq!(models[0].description, "opencode");
+        // Only the first slash splits, so a nested id keeps its tail.
+        assert_eq!(models[2].label, "anthropic/x");
+    }
+
+    #[test]
+    fn pi_table_parses_and_skips_the_header() {
+        let models = parse_pi_models(PI_TABLE);
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "anthropic/claude-fable-5");
         assert_eq!(models[0].label, "claude-fable-5");
         assert_eq!(models[0].description, "anthropic · 1M ctx · 128K out");
         assert_eq!(models[1].id, "openai/gpt-5-codex");
+    }
 
-        let failing = fx.script("echo boom >&2\nexit 1");
-        assert!(list_pi_models(&failing).is_err());
+    #[test]
+    fn list_models_runs_each_backends_listing_command() {
+        let fx = Fixture::new("list-codex");
+        let bin = fx.script(&format!("cat <<'EOF'\n{CODEX_JSON}\nEOF"));
+        let ids: Vec<String> = list_models(Kind::Codex, &bin)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids[0], "gpt-5.6-sol");
+
+        let fx = Fixture::new("list-opencode");
+        let bin = fx.script("printf '%s\\n' 'opencode/big-pickle' 'anthropic/claude-opus-4-8'");
+        let ids: Vec<String> = list_models(Kind::Opencode, &bin)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, ["opencode/big-pickle", "anthropic/claude-opus-4-8"]);
+
+        let fx = Fixture::new("list-pi");
+        let bin = fx.script(&format!("cat <<'EOF'\n{PI_TABLE}EOF"));
+        let ids: Vec<String> = list_models(Kind::Pi, &bin)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, ["anthropic/claude-fable-5", "openai/gpt-5-codex"]);
+    }
+
+    #[test]
+    fn a_failing_listing_command_is_an_error_carrying_its_stderr() {
+        let fx = Fixture::new("list-fails");
+        let bin = fx.script("echo 'error: unrecognized subcommand' >&2\nexit 2");
+        let err = list_models(Kind::Codex, &bin).unwrap_err().to_string();
+        assert!(err.contains("unrecognized subcommand"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_listing_is_an_empty_catalog_not_an_error() {
+        let fx = Fixture::new("list-empty");
+        let bin = fx.script("exit 0");
+        for kind in [Kind::Codex, Kind::Opencode, Kind::Pi] {
+            assert!(list_models(kind, &bin).unwrap().is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn claude_lists_no_models_without_spawning_anything() {
+        // No listing command exists, so the bin is never reached — proving the
+        // short-circuit runs before the spawn.
+        assert!(list_models(Kind::Claude, "/definitely/not/a/binary")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs the real CLIs installed"]
+    fn the_real_clis_list_models_we_can_parse() {
+        // Spends no API call — every listing is local — but it is the only
+        // check that the three parsers still match the real output formats.
+        for kind in [Kind::Codex, Kind::Opencode, Kind::Pi] {
+            let models = list_models(kind, kind.default_bin())
+                .unwrap_or_else(|e| panic!("{}: {e}", kind.as_str()));
+            assert!(!models.is_empty(), "{} listed nothing", kind.as_str());
+            for m in &models {
+                assert!(!m.id.is_empty(), "{}: id-less row {m:?}", kind.as_str());
+                assert!(!m.label.is_empty(), "{}: label-less {m:?}", kind.as_str());
+            }
+            println!(
+                "{}: {} models, first {:?}",
+                kind.as_str(),
+                models.len(),
+                models[0]
+            );
+        }
+    }
+
+    #[test]
+    fn the_model_catalog_chain_is_terminated() {
+        for kind in [Kind::Claude, Kind::Codex, Kind::Opencode, Kind::Pi] {
+            let _ = model_catalog(kind);
+        }
+        assert!(
+            NoCatalog.claims(Kind::Claude),
+            "the terminal link must be total"
+        );
     }
 
     #[test]
@@ -1119,6 +1462,16 @@ mod tests {
 
         let argv = build_argv(Kind::Codex, "codex", &args(&["-m", "gpt-x"]), "o3", None, "x");
         assert!(!argv.iter().any(|a| a == "--model"));
+
+        let argv = build_argv(
+            Kind::Opencode,
+            "opencode",
+            &args(&["-m", "anthropic/x"]),
+            "opencode/y",
+            None,
+            "p",
+        );
+        assert!(!argv.iter().any(|a| a == "--model"), "{argv:?}");
     }
 
     #[test]

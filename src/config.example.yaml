@@ -2,6 +2,13 @@
 # User keys override defaults; anything omitted keeps the built-in value.
 
 defaults:
+  # A scalar applies to the agent whose catalog lists it; every other agent
+  # starts on its own CLI default. Or give each one a model:
+  #   model:
+  #     claude: opus
+  #     codex: gpt-5.6-terra
+  #     opencode: anthropic/claude-opus-4-8
+  #     pi: anthropic/claude-fable-5
   model: opus-4.6
   project_dir: ~/code
   user:

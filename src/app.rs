@@ -1,9 +1,10 @@
 //! The application: terminal setup, routing between screens, and the event
 //! loop that ties input, the state store and the agent backends together.
 
+use std::collections::HashMap;
 use std::io::Stdout;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use crossterm::event::{
@@ -51,6 +52,24 @@ impl Route {
     }
 }
 
+/// One backend's model catalog, as the prefetch thread leaves it.
+#[derive(Clone, Debug)]
+enum Catalog {
+    /// A worker is asking the CLI right now.
+    Loading,
+    /// What the CLI listed. Never empty.
+    Ready(Vec<session::ModelOption>),
+    /// There is nothing to list, and nothing went wrong: claude has no listing
+    /// command at all, and a CLI with no configured providers lists nothing.
+    Unlisted,
+    /// The CLI could not be asked. Sticky for the run: a missing binary must
+    /// not have a worker spawned at it on every redraw.
+    Failed,
+}
+
+/// Model catalogs by backend name, shared with the threads that fill them.
+type Catalogs = Arc<Mutex<HashMap<String, Catalog>>>;
+
 /// A turn queued at session-creation time, dispatched once the screen is up.
 struct PendingTurn {
     session_id: String,
@@ -79,9 +98,12 @@ pub struct App {
     codex: Arc<cli::Adapter>,
     opencode: Arc<cli::Adapter>,
     pi: Arc<cli::Adapter>,
-    /// `pi --list-models` output, fetched on first picker open (~0.8s) and
-    /// cached for the rest of the run.
-    pi_models: Option<Vec<session::ModelOption>>,
+    /// Live CLI model catalogs by backend, fetched off the UI thread when a
+    /// session using that backend is opened and kept for the rest of the run.
+    model_catalogs: Catalogs,
+    /// Backends whose listing failure has already been reported, so the toast
+    /// fires once instead of on every redraw.
+    catalog_failures_toasted: Vec<String>,
 }
 
 impl App {
@@ -130,7 +152,8 @@ impl App {
             codex,
             opencode,
             pi,
-            pi_models: None,
+            model_catalogs: Catalogs::default(),
+            catalog_failures_toasted: Vec::new(),
         }
     }
 
@@ -398,6 +421,7 @@ fn event_loop(app: &mut App, terminal: &mut Term, events: &EventStream) -> Resul
             }
         }
 
+        sync_model_catalog(app);
         if let Some((_, until)) = &app.toast {
             if now_ms() > *until {
                 app.toast = None;
@@ -726,30 +750,142 @@ fn open_model_picker(app: &mut App) {
     let Some(session) = app.current_session() else {
         return;
     };
-    app.ss.model_options = match session.backend.as_str() {
-        "pi" => pi_model_options(app),
-        other => session::builtin_model_options(other),
-    };
+    app.ss.model_options = model_options_for(app, &session.backend, &session.model);
     app.ss.open_overlay(session::OverlayKind::ModelPicker);
 }
 
-/// pi's real catalog, via `pi --list-models`; falls back to the built-in
-/// placeholder entry when the CLI can't be asked.
-fn pi_model_options(app: &mut App) -> Vec<session::ModelOption> {
-    if let Some(cached) = &app.pi_models {
-        return cached.clone();
+/// The picker rows for a backend: its CLI's live catalog once the prefetch has
+/// landed, and the built-in table until then or when the CLI can't be asked.
+///
+/// The built-in placeholder always leads, because it is the model a fresh
+/// session of that backend actually runs and so has to stay pickable.
+fn model_options_for(app: &App, backend: &str, session_model: &str) -> Vec<session::ModelOption> {
+    let mut options = session::builtin_model_options(backend);
+    match app.catalog(backend) {
+        Some(Catalog::Ready(models)) => options.extend(models),
+        Some(Catalog::Loading) => options.push(session::ModelOption {
+            id: String::new(),
+            label: "Loading models…".to_string(),
+            description: format!("asking {backend}"),
+        }),
+        Some(Catalog::Unlisted) | Some(Catalog::Failed) | None => {}
     }
-    match cli::list_pi_models(&app.cfg.agents.pi.bin) {
-        Ok(models) if !models.is_empty() => {
-            app.pi_models = Some(models.clone());
-            models
+    session::ensure_current_model_row(&mut options, session_model, backend);
+    options
+}
+
+impl App {
+    fn catalog(&self, backend: &str) -> Option<Catalog> {
+        self.model_catalogs.lock().unwrap().get(backend).cloned()
+    }
+}
+
+/// Keep the visible session's model catalog fetched and honoured.
+///
+/// Runs once per loop pass rather than at the handful of places that open a
+/// session, so every route in — the dashboard, a new session, the sidebar, a
+/// deletion falling through to the next one — is covered by one hook.
+fn sync_model_catalog(app: &mut App) {
+    if app.route != Route::Session {
+        return;
+    }
+    let Some(session) = app.current_session() else {
+        return;
+    };
+    let backend = session.backend.clone();
+    match app.catalog(&backend) {
+        None => start_catalog_fetch(app, &backend),
+        Some(Catalog::Ready(models)) => apply_catalog(app, &session, &models),
+        Some(Catalog::Loading) | Some(Catalog::Unlisted) => {}
+        Some(Catalog::Failed) => {
+            if !app.catalog_failures_toasted.contains(&backend) {
+                app.catalog_failures_toasted.push(backend.clone());
+                app.toast(&format!(
+                    "Could not list {backend} models; showing the CLI default"
+                ));
+            }
         }
-        Ok(_) => session::builtin_model_options("pi"),
-        Err(e) => {
-            tracing::warn!("pi --list-models failed: {e}");
-            app.toast("Could not list pi models; showing the CLI default");
-            session::builtin_model_options("pi")
+    }
+
+    // A picker opened while the fetch was still out swaps in the real rows as
+    // soon as they land, on the next tick.
+    if app.ss.overlay.as_ref().map(|o| o.kind) == Some(session::OverlayKind::ModelPicker) {
+        let fresh = model_options_for(app, &backend, &session.model);
+        if fresh != app.ss.model_options {
+            app.ss.model_options = fresh;
         }
+    }
+}
+
+/// Ask a backend's CLI for its catalog on a worker thread.
+fn start_catalog_fetch(app: &mut App, backend: &str) {
+    let Some(kind) = cli::Kind::from_name(backend) else {
+        // "mock", and anything a future session file might name.
+        return;
+    };
+    let bin = app
+        .cfg
+        .agents
+        .runtime(backend)
+        .map(|rt| rt.bin.clone())
+        .unwrap_or_else(|| kind.default_bin().to_string());
+    app.model_catalogs
+        .lock()
+        .unwrap()
+        .insert(backend.to_string(), Catalog::Loading);
+
+    let catalogs = app.model_catalogs.clone();
+    let name = backend.to_string();
+    // Detached: the result is picked up from the shared map, and the 150ms
+    // tick redraws often enough that no extra wakeup is needed.
+    let spawned = std::thread::Builder::new()
+        .name(format!("atelier-{name}-models"))
+        .spawn(move || {
+            let outcome = match cli::list_models(kind, &bin) {
+                Ok(models) if !models.is_empty() => Catalog::Ready(models),
+                // claude has no listing command, so it lands here every time
+                // and keeps its curated rows, silently.
+                Ok(_) => Catalog::Unlisted,
+                Err(e) => {
+                    tracing::warn!("listing {name} models failed: {e}");
+                    Catalog::Failed
+                }
+            };
+            catalogs.lock().unwrap().insert(name, outcome);
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("spawning the {backend} model listing failed: {e}");
+        app.model_catalogs
+            .lock()
+            .unwrap()
+            .insert(backend.to_string(), Catalog::Failed);
+    }
+}
+
+/// Reconcile the session's stored model with what its CLI actually offers.
+///
+/// A model an older atelier stored, a `defaults.model` typo, or one the CLI has
+/// since dropped would fail the turn with an obscure CLI error; fall back to the
+/// backend's own default instead and say so. Only backends with a live catalog
+/// are policed — claude cannot enumerate its models, so its curated list is not
+/// evidence that a model is wrong.
+fn apply_catalog(app: &mut App, session: &Session, models: &[session::ModelOption]) {
+    let backend = session.backend.as_str();
+    let stored = session.model.as_str();
+    // The placeholder id is the backend's own name and already means "the
+    // CLI's default", so it is always valid.
+    if stored.is_empty()
+        || stored == backend
+        || models
+            .iter()
+            .any(|m| session::model_matches(&m.id, stored))
+    {
+        return;
+    }
+    if app.store.set_session_model(&session.id, backend).is_ok() {
+        app.toast(&format!(
+            "{backend} has no model '{stored}'; using its default"
+        ));
     }
 }
 
@@ -770,6 +906,11 @@ fn apply_model_selection(app: &mut App) {
         app.toast("No models available for this backend");
         return;
     };
+    // The "Loading models…" placeholder row carries no id.
+    if model.id.is_empty() {
+        app.toast("Still asking the CLI for its models");
+        return;
+    }
     if session::model_matches(&model.id, &session.model) {
         app.toast(&format!("Model already {}", model.label));
         return;
@@ -1071,6 +1212,61 @@ mod tests {
         }
     }
 
+    impl Fixture {
+        /// A fake agent CLI, so no test ever shells out to a real one.
+        fn script(&self, name: &str, body: &str) -> String {
+            let path = self.dir.join(format!("{name}.sh"));
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            path.to_string_lossy().into_owned()
+        }
+
+        /// Open a session on this backend, the way every route into the screen
+        /// leaves the app.
+        fn open_session(&mut self, backend: &str, model: &str) {
+            self.app
+                .store
+                .create_session(Session {
+                    id: "s1".into(),
+                    project_id: "scratch".into(),
+                    title: "t".into(),
+                    model: model.into(),
+                    backend: backend.into(),
+                    branch: "main".into(),
+                    status: crate::state::SessionStatus::Running,
+                    status_text: String::new(),
+                    progress: 0.0,
+                    started_at_ms: 1,
+                    updated_at_ms: 1,
+                    tokens: 0,
+                    backend_session_id: String::new(),
+                    log: vec![],
+                })
+                .unwrap();
+            self.app.current_session_id = Some("s1".into());
+            self.app.route = Route::Session;
+        }
+
+        /// Drive the loop's catalog hook until the prefetch thread has landed.
+        fn settle_catalog(&mut self, backend: &str) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                sync_model_catalog(&mut self.app);
+                if !matches!(self.app.catalog(backend), None | Some(Catalog::Loading)) {
+                    // One more pass, so the landed catalog is acted on.
+                    sync_model_catalog(&mut self.app);
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "catalog never landed");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
     fn type_str(app: &mut App, text: &str) {
         for c in text.chars() {
             assert!(!handle_key(app, &Key::ch(c)), "typing should not quit");
@@ -1262,9 +1458,10 @@ mod tests {
 
         // The claude catalog was resolved when the picker opened.
         let ids: Vec<&str> = f.app.ss.model_options.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["fable", "opus", "sonnet", "haiku"]);
+        assert_eq!(ids, ["claude", "opus", "fable", "sonnet", "haiku"]);
 
-        // Down×2 + Enter selects the third claude model.
+        // Down×3 + Enter selects the fourth row.
+        handle_key(&mut f.app, &Key::new(Code::Down, Mods::NONE));
         handle_key(&mut f.app, &Key::new(Code::Down, Mods::NONE));
         handle_key(&mut f.app, &Key::new(Code::Down, Mods::NONE));
         handle_key(&mut f.app, &Key::new(Code::Enter, Mods::NONE));
@@ -1272,6 +1469,99 @@ mod tests {
         let session = f.app.store.get_session("s1").unwrap().unwrap();
         assert_eq!(session.model, "sonnet");
         assert!(session.log.is_empty(), "no turn was dispatched");
+    }
+
+    const CODEX_JSON: &str = r#"{"models":[
+        {"slug":"gpt-5.6-sol","display_name":"GPT-5.6-Sol","visibility":"list","priority":1},
+        {"slug":"gpt-5.4-mini","display_name":"GPT-5.4-Mini","visibility":"list","priority":23}
+    ]}"#;
+
+    #[test]
+    fn a_codex_picker_lists_the_cli_catalog_and_asks_only_once() {
+        let mut f = fixture();
+        let calls = f.dir.join("calls.log");
+        let bin = f.script(
+            "codex",
+            &format!("echo call >> {}\ncat <<'EOF'\n{CODEX_JSON}\nEOF", calls.display()),
+        );
+        f.app.cfg.agents.codex.bin = bin;
+        f.open_session("codex", "codex");
+        f.settle_catalog("codex");
+
+        type_str(&mut f.app, "/model");
+        let ids: Vec<&str> = f.app.ss.model_options.iter().map(|m| m.id.as_str()).collect();
+        // The placeholder leads — it is what this session actually runs — and
+        // the live rows follow in the CLI's own priority order.
+        assert_eq!(ids, ["codex", "gpt-5.6-sol", "gpt-5.4-mini"]);
+
+        // Reopening reuses the cache rather than shelling out again.
+        handle_key(&mut f.app, &Key::new(Code::Escape, Mods::NONE));
+        f.settle_catalog("codex");
+        type_str(&mut f.app, "/model");
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+
+        // And picking a live row writes it through.
+        handle_key(&mut f.app, &Key::new(Code::Down, Mods::NONE));
+        handle_key(&mut f.app, &Key::new(Code::Enter, Mods::NONE));
+        assert_eq!(
+            f.app.store.get_session("s1").unwrap().unwrap().model,
+            "gpt-5.6-sol"
+        );
+    }
+
+    #[test]
+    fn a_failing_listing_falls_back_to_the_builtin_row_and_toasts_once() {
+        let mut f = fixture();
+        f.app.cfg.agents.codex.bin = f.script("codex", "echo boom >&2\nexit 2");
+        f.open_session("codex", "codex");
+        f.settle_catalog("codex");
+        assert!(f.app.toast.is_some(), "the failure is reported");
+
+        f.app.toast = None;
+        sync_model_catalog(&mut f.app);
+        assert!(f.app.toast.is_none(), "and reported only once");
+
+        type_str(&mut f.app, "/model");
+        let ids: Vec<&str> = f.app.ss.model_options.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["codex"]);
+    }
+
+    #[test]
+    fn a_model_the_cli_does_not_list_falls_back_to_the_backend_default() {
+        let mut f = fixture();
+        f.app.cfg.agents.codex.bin = f.script("codex", &format!("cat <<'EOF'\n{CODEX_JSON}\nEOF"));
+        // A model an older atelier stored, or a `defaults.model` typo.
+        f.open_session("codex", "gpt-4o-imaginary");
+        f.settle_catalog("codex");
+
+        let session = f.app.store.get_session("s1").unwrap().unwrap();
+        assert_eq!(session.model, "codex", "rewritten to the CLI's default");
+        let toast = f.app.toast.as_ref().expect("the rewrite is announced").0.clone();
+        assert!(toast.contains("gpt-4o-imaginary"), "{toast}");
+    }
+
+    #[test]
+    fn a_claude_model_is_never_rewritten_because_its_list_is_not_authoritative() {
+        let mut f = fixture();
+        // claude has no listing command, so nothing here can prove the model
+        // wrong — `--model` also takes full names and third-party ids.
+        f.app.cfg.agents.claude.bin = "/definitely/not/a/binary".into();
+        f.open_session("claude", "claude-fable-5");
+        f.settle_catalog("claude");
+
+        assert_eq!(
+            f.app.store.get_session("s1").unwrap().unwrap().model,
+            "claude-fable-5"
+        );
+        assert!(f.app.toast.is_none(), "and nothing is reported");
+
+        // The picker still shows what the session runs, alongside the aliases.
+        type_str(&mut f.app, "/model");
+        let ids: Vec<&str> = f.app.ss.model_options.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["claude", "opus", "fable", "sonnet", "haiku", "claude-fable-5"]
+        );
     }
 
     #[test]

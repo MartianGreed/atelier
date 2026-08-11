@@ -66,35 +66,45 @@ pub struct CatalogModel {
 /// The built-in model catalog, keyed by backend. Sessions choose their agent up
 /// front and their model from here, in-session, via `/model`.
 ///
-/// The claude ids are the CLI's tier aliases ("an alias for the latest model,
-/// e.g. 'fable', 'opus', or 'sonnet'" per `claude --help`), so they keep
-/// resolving to the newest version of each tier; the labels name the current
-/// versions. The single-entry backends carry a placeholder whose id is the
-/// backend name, which the argv builder reads as "whatever the CLI defaults to".
-pub const MODELS: [CatalogModel; 7] = [
+/// Every backend leads with a placeholder whose id is the backend name, which
+/// the argv builder reads as "whatever the CLI defaults to" — the same first
+/// entry claude's own `/model` offers.
+///
+/// claude cannot enumerate its models, so its rows are the CLI's tier aliases
+/// ("an alias for the latest model, e.g. 'fable', 'opus', or 'sonnet'" per
+/// `claude --help`). The aliases keep resolving to the newest model of each
+/// tier; only the labels and descriptions here go stale, and they mirror what
+/// `claude`'s picker shows.
+pub const MODELS: [CatalogModel; 8] = [
+    CatalogModel {
+        id: "claude",
+        label: "Claude default",
+        backend: "claude",
+        description: "Whatever model the claude CLI is configured to use.",
+    },
+    CatalogModel {
+        id: "opus",
+        label: "Claude Opus 5",
+        backend: "claude",
+        description: "Opus 5 with 1M context · best for everyday, complex tasks.",
+    },
     CatalogModel {
         id: "fable",
         label: "Claude Fable 5",
         backend: "claude",
-        description: "Mythos-tier reasoning above Opus for the hardest work.",
-    },
-    CatalogModel {
-        id: "opus",
-        label: "Claude Opus 4.8",
-        backend: "claude",
-        description: "Deep reasoning for complex rewrites and architecture.",
+        description: "Most capable for your hardest and longest-running tasks.",
     },
     CatalogModel {
         id: "sonnet",
         label: "Claude Sonnet 5",
         backend: "claude",
-        description: "Balanced speed and quality for most coding tasks.",
+        description: "Efficient for routine tasks.",
     },
     CatalogModel {
         id: "haiku",
         label: "Claude Haiku 4.5",
         backend: "claude",
-        description: "Fast and affordable for small tasks and refactors.",
+        description: "Fastest for quick answers.",
     },
     CatalogModel {
         id: "codex",
@@ -159,8 +169,14 @@ pub fn model_matches(candidate_id: &str, session_model: &str) -> bool {
         && session_model.as_bytes().get(candidate_id.len()) == Some(&b'-')
 }
 
+/// A claude tier alias — the entries the suffix rule is allowed to widen.
+///
+/// The placeholder is excluded: its id is the backend name, so letting it
+/// absorb a suffix would make "claude-fable-5" read as the CLI's default.
 fn is_claude_alias(id: &str) -> bool {
-    MODELS.iter().any(|m| m.backend == "claude" && m.id == id)
+    MODELS
+        .iter()
+        .any(|m| m.backend == "claude" && m.id != m.backend && m.id == id)
 }
 
 /// Make sure the session's own model is representable in the picker.
@@ -864,7 +880,9 @@ mod tests {
             .into_iter()
             .map(|m| m.id)
             .collect();
-        assert_eq!(claude, ["fable", "opus", "sonnet", "haiku"]);
+        // The CLI's own default leads, then the tier aliases in the order
+        // claude's picker offers them.
+        assert_eq!(claude, ["claude", "opus", "fable", "sonnet", "haiku"]);
         assert_eq!(builtin_model_options("codex").len(), 1);
         assert!(builtin_model_options("mock").is_empty());
     }
@@ -873,7 +891,7 @@ mod tests {
     fn filter_model_options_narrows_by_id_and_label() {
         let options = builtin_model_options("claude");
         let all = filter_model_options(&options, "");
-        assert_eq!(all.len(), 4);
+        assert_eq!(all.len(), 5);
         let narrowed: Vec<&str> = filter_model_options(&options, " Ha ")
             .iter()
             .map(|m| m.id.as_str())
@@ -890,6 +908,45 @@ mod tests {
         assert!(!model_matches("opus", "opusx"));
         assert!(!model_matches("opus", "sonnet"));
         assert!(model_matches("anthropic/claude-fable-5", "anthropic/claude-fable-5"));
+    }
+
+    #[test]
+    fn the_version_suffix_rule_does_not_reach_the_live_catalogs() {
+        // codex lists both of these, and pi lists dated pairs like
+        // "claude-opus-4-5" / "claude-opus-4-5-20251101". Folding the longer
+        // into the shorter would check the wrong row and make switching
+        // between the two a silent no-op.
+        assert!(!model_matches("gpt-5.4", "gpt-5.4-mini"));
+        assert!(!model_matches(
+            "anthropic/claude-opus-4-5",
+            "anthropic/claude-opus-4-5-20251101"
+        ));
+        // Nor does claude's own placeholder swallow a full model name.
+        assert!(!model_matches("claude", "claude-fable-5"));
+        assert!(model_matches("claude", "claude"));
+    }
+
+    #[test]
+    fn ensure_current_model_row_surfaces_an_unlisted_session_model() {
+        let mut options = builtin_model_options("claude");
+        let listed = options.len();
+
+        // Already offered, in either spelling: nothing is added.
+        ensure_current_model_row(&mut options, "sonnet", "claude");
+        ensure_current_model_row(&mut options, "opus-4.6", "claude");
+        ensure_current_model_row(&mut options, "", "claude");
+        assert_eq!(options.len(), listed);
+
+        ensure_current_model_row(&mut options, "claude-fable-5", "claude");
+        assert_eq!(options.len(), listed + 1);
+        let row = options.last().unwrap();
+        assert_eq!(row.id, "claude-fable-5");
+        assert_eq!(row.label, "claude-fable-5");
+        assert!(row.description.contains("not listed by claude"));
+
+        // And it is idempotent — the row it added now matches.
+        ensure_current_model_row(&mut options, "claude-fable-5", "claude");
+        assert_eq!(options.len(), listed + 1);
     }
 
     #[test]

@@ -44,15 +44,31 @@ pub struct UserInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Defaults {
+    /// The scalar form of `defaults.model`. Empty when the map form was used.
     pub model: String,
+    /// The map form of `defaults.model`: a starting model per agent. Every
+    /// agent has its own catalog, so one scalar cannot speak for all four.
+    pub agent_models: Vec<(String, String)>,
     pub project_dir: String,
     pub user: UserInfo,
+}
+
+impl Defaults {
+    /// The configured starting model for `agent`, from the map form only.
+    /// The scalar form is resolved against the model catalogs by the caller.
+    pub fn agent_model(&self, agent: &str) -> Option<&str> {
+        self.agent_models
+            .iter()
+            .find(|(name, _)| name == agent)
+            .map(|(_, model)| model.as_str())
+    }
 }
 
 impl Default for Defaults {
     fn default() -> Self {
         Self {
             model: "opus".into(),
+            agent_models: Vec::new(),
             project_dir: "~/code".into(),
             user: UserInfo::default(),
         }
@@ -82,6 +98,22 @@ pub struct Agents {
     pub codex: AgentRuntime,
     pub opencode: AgentRuntime,
     pub pi: AgentRuntime,
+}
+
+/// Every agent's name, in picker order. The one place the set is spelled out.
+pub const AGENT_NAMES: [&str; 4] = ["claude", "codex", "opencode", "pi"];
+
+impl Agents {
+    /// The runtime for an agent by name, or `None` for anything that isn't one.
+    pub fn runtime(&self, name: &str) -> Option<&AgentRuntime> {
+        Some(match name {
+            "claude" => &self.claude,
+            "codex" => &self.codex,
+            "opencode" => &self.opencode,
+            "pi" => &self.pi,
+            _ => return None,
+        })
+    }
 }
 
 impl Default for Agents {
@@ -264,8 +296,22 @@ fn apply_defaults(d: &mut Defaults, v: &Yaml<'_>) {
     if v.as_mapping().is_none() {
         return;
     }
-    if let Some(s) = get_str(v, "model") {
-        d.model = s.into_owned();
+    // `model` is either a scalar — the model for whichever agent's catalog
+    // lists it — or a map of one starting model per agent.
+    if let Some(node) = v.as_mapping_get("model") {
+        if let Some(s) = scalar_text(node) {
+            d.model = s.into_owned();
+            d.agent_models.clear();
+        } else if node.as_mapping().is_some() {
+            d.model.clear();
+            d.agent_models = AGENT_NAMES
+                .iter()
+                .filter_map(|name| {
+                    let model = get_str(node, name)?;
+                    Some((name.to_string(), model.into_owned()))
+                })
+                .collect();
+        }
     }
     if let Some(s) = get_str(v, "project_dir") {
         d.project_dir = s.into_owned();
@@ -637,6 +683,36 @@ keymap:
             cfg.lookup(Scope::Session, &Key::new(Code::Char('h'), Mods::ctrl())),
             Some(Action::ToggleSidebar)
         );
+    }
+
+    #[test]
+    fn defaults_model_takes_a_scalar_or_a_map_per_agent() {
+        let scalar = parse("defaults:\n  model: sonnet\n").unwrap();
+        assert_eq!(scalar.defaults.model, "sonnet");
+        assert!(scalar.defaults.agent_models.is_empty());
+        assert_eq!(scalar.defaults.agent_model("claude"), None);
+
+        // Each agent has its own catalog, so the map form gives each a model.
+        let mapped = parse(
+            "defaults:\n  model:\n    claude: fable\n    codex: gpt-5.6-terra\n    nope: x\n",
+        )
+        .unwrap();
+        assert_eq!(mapped.defaults.agent_model("claude"), Some("fable"));
+        assert_eq!(mapped.defaults.agent_model("codex"), Some("gpt-5.6-terra"));
+        assert_eq!(mapped.defaults.agent_model("pi"), None);
+        // Unknown keys are not agents and are dropped.
+        assert_eq!(mapped.defaults.agent_model("nope"), None);
+        // The map replaces the built-in scalar rather than stacking on it.
+        assert_eq!(mapped.defaults.model, "");
+    }
+
+    #[test]
+    fn agent_runtimes_resolve_by_name() {
+        let cfg = parse(DEFAULT_YAML).unwrap();
+        for name in AGENT_NAMES {
+            assert_eq!(cfg.agents.runtime(name).map(|r| r.bin.as_str()), Some(name));
+        }
+        assert!(cfg.agents.runtime("mock").is_none());
     }
 
     #[test]

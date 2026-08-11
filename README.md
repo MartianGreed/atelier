@@ -29,7 +29,7 @@ Claude Code, Codex, OpenCode, and Pi are all great — and all different. Differ
 - **Sessions that persist.** Every session is a JSON file in `~/.atelier/sessions/`, appended live as the agent streams. Create sub-sessions (`a`), delete (`d`), clear (`c` or `/clear`), and jump between sessions in a searchable, alphabetically sorted sidebar.
 - **Streaming markdown timeline.** Agent output renders as formatted markdown as it arrives, with a composer that supports attachments and an inspector pane (`I`) for the raw details.
 - **Plan mode.** Toggle with `Shift+Tab` or type `/plan <task>` — atelier prepends a backend-agnostic planning prompt so any agent produces a decision-complete plan before touching code, in a comparable format across backends.
-- **Agent up front, model in-session.** The new-session form picks the agent — `claude`, `codex`, `opencode` or `pi` — and each session starts on that CLI's own default model. `/model` changes it without losing the session; the picker ships with Claude Fable 5 (`fable`), Claude Opus 4.8 (`opus`), Claude Sonnet 5 (`sonnet`), Claude Haiku 4.5 (`haiku`), plus `codex`, `opencode`, and `pi` (Pi's model list is fetched live from `pi --list-models`).
+- **Agent up front, model in-session.** The new-session form picks the agent — `claude`, `codex`, `opencode` or `pi` — and each session starts on that CLI's own default model. `/model` changes it without losing the session, and only ever offers models the agent really has: the list comes from `codex debug models`, `opencode models` and `pi --list-models`, fetched in the background when you open a session. claude's CLI can't enumerate its models, so it offers what `claude`'s own picker does: its default, plus the tier aliases `opus` / `fable` / `sonnet` / `haiku`. A session carrying a model its agent no longer lists falls back to that agent's default, with a note.
 - **Cancellation that actually cancels.** `Esc` twice to cancel, `Ctrl+X` to stop, `Space` to pause. atelier signals the agent's entire process group and escalates to SIGKILL if needed — no orphaned Node processes left burning tokens.
 - **Everything is rebindable.** All keybindings live in a YAML config, scoped per screen.
 
@@ -116,8 +116,9 @@ atelier copies its default config to `~/.atelier/config.yaml` on first run. Anyt
 
 ```yaml
 defaults:
-  model: opus            # model a new session starts on, when it belongs to
-                         # the agent picked for it; else that agent's default
+  model: opus            # model a new session starts on; a scalar applies to
+                         # the agent whose catalog lists it. Or one per agent:
+                         #   model: {claude: opus, codex: gpt-5.6-terra}
   project_dir: ~/code    # where the new-session form starts browsing
   user:
     display_name: ""     # dashboard greeting; blank → $USER capitalized

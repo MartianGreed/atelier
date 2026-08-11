@@ -237,13 +237,17 @@ fn draw_model_picker(
     }
 
     if candidates.is_empty() {
+        // A catalog can run to hundreds of rows, so typing to narrow it is the
+        // normal path; blaming the backend for a query that matches nothing
+        // would read as "this agent has no models at all".
+        let message = if query.trim().is_empty() {
+            format!("No models for backend '{}'", session.backend)
+        } else {
+            format!("No {} models matching '{}'", session.backend, query.trim())
+        };
         pane.print(
             &[Span::styled(
-                clip_codepoints(
-                    &format!("No models for backend '{}'", session.backend),
-                    w.saturating_sub(4),
-                )
-                .to_string(),
+                clip_codepoints(&message, w.saturating_sub(4)).to_string(),
                 st(p.dim, p.surface).add_modifier(Modifier::ITALIC),
             )],
             2,
@@ -268,9 +272,10 @@ fn draw_model_picker(
         let marker = if is_sel { "› " } else { "  " };
         pane.print(&[Span::styled(marker, st(p.text, bg))], 2, row_y);
         let mut name_spans = vec![Span::styled(m.label.as_str(), stb(p.text, bg))];
-        // pi ids are `provider/<label>`; repeating them next to the label is
-        // noise (the provider already leads the description).
-        if !m.id.ends_with(m.label.as_str()) {
+        // pi and opencode ids are `provider/<label>`; repeating them next to
+        // the label is noise (the provider already leads the description). The
+        // idless row is the "still loading" placeholder.
+        if !m.id.is_empty() && !m.id.ends_with(m.label.as_str()) {
             name_spans.push(Span::styled(format!("  {}", m.id), st(p.dim, bg)));
         }
         let name_x = pane.print(&name_spans, 4, row_y);
@@ -286,7 +291,7 @@ fn draw_model_picker(
                 row_y,
             );
         }
-        if super::model_matches(&m.id, &session.model) {
+        if !m.id.is_empty() && super::model_matches(&m.id, &session.model) {
             pane.print(
                 &[Span::styled(skin.g.check, st(p.live, bg))],
                 w.saturating_sub(3),
@@ -1519,8 +1524,9 @@ mod tests {
         state.model_options = super::super::builtin_model_options("claude");
         state.open_overlay(OverlayKind::ModelPicker);
         let all = render_lines(180, 48, &mut state, &session, false).join("\n");
+        assert!(all.contains("Claude default"));
         assert!(all.contains("Claude Fable 5"));
-        assert!(all.contains("Claude Opus 4.8"));
+        assert!(all.contains("Claude Opus 5"));
         assert!(all.contains("Claude Sonnet 5"));
         assert!(all.contains("Claude Haiku 4.5"));
         assert!(all.contains("Type to filter models…"));
@@ -1531,12 +1537,50 @@ mod tests {
         assert!(all.contains("Claude Haiku"));
         assert!(!all.contains("Claude Opus"));
 
+        // A query matching nothing blames the query, not the backend: with a
+        // catalog of hundreds, filtering to nothing is a typo, not an agent
+        // that has no models.
+        state.overlay.as_mut().unwrap().query.clear();
+        state.overlay.as_mut().unwrap().query.insert_at_cursor("gpt");
+        let all = render_lines(180, 48, &mut state, &session, false).join("\n");
+        assert!(all.contains("No claude models matching 'gpt'"), "{all}");
+
         let mut other = session_with(vec![]);
         other.backend = "mock".into();
         state.model_options.clear();
         state.overlay.as_mut().unwrap().query.clear();
         let all = render_lines(180, 48, &mut state, &other, false).join("\n");
         assert!(all.contains("No models for backend 'mock'"));
+    }
+
+    #[test]
+    fn the_model_picker_renders_a_catalog_of_hundreds() {
+        // opencode lists ~200 models; the popup windows them rather than
+        // overflowing, and the loading placeholder carries no id to print.
+        let session = session_with(vec![]);
+        let mut state = State::new();
+        state.model_options = (0..200)
+            .map(|i| super::super::ModelOption {
+                id: format!("provider/model-{i}"),
+                label: format!("model-{i}"),
+                description: "provider".into(),
+            })
+            .collect();
+        state.model_options.insert(
+            0,
+            super::super::ModelOption {
+                id: String::new(),
+                label: "Loading models…".into(),
+                description: "asking opencode".into(),
+            },
+        );
+        state.open_overlay(OverlayKind::ModelPicker);
+        for (w, h) in [(180u16, 48u16), (120, 40), (60, 12)] {
+            let all = render_lines(w, h, &mut state, &session, false).join("\n");
+            assert!(!all.is_empty());
+        }
+        let all = render_lines(180, 48, &mut state, &session, false).join("\n");
+        assert!(all.contains("Loading models…"));
     }
 
     #[test]
@@ -1547,7 +1591,7 @@ mod tests {
         state.open_overlay(OverlayKind::ModelPicker);
         state.overlay.as_mut().unwrap().selected = 99;
         render_lines(180, 48, &mut state, &session, false);
-        assert_eq!(state.overlay.as_ref().unwrap().selected, 3);
+        assert_eq!(state.overlay.as_ref().unwrap().selected, 4);
     }
 
     #[test]
