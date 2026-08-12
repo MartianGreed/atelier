@@ -31,7 +31,7 @@ pub enum Action {
     NextSession,
     PrevSession,
     ToggleInspector,
-    ToggleSidebar,
+    ToggleExpand,
     FocusPrompt,
     FocusTimeline,
     FocusSidebar,
@@ -70,7 +70,7 @@ impl Action {
             NextSession => "next_session",
             PrevSession => "prev_session",
             ToggleInspector => "toggle_inspector",
-            ToggleSidebar => "toggle_sidebar",
+            ToggleExpand => "toggle_expand",
             FocusPrompt => "focus_prompt",
             FocusTimeline => "focus_timeline",
             FocusSidebar => "focus_sidebar",
@@ -102,6 +102,10 @@ impl Action {
             // configs written against that name keep working.
             "cycle_model" => CycleAgent,
             "cycle_model_back" => CycleAgentBack,
+            // The sidebar used to be hideable. Configs binding the old toggle
+            // now jump to agent selection instead — which is what pressing it
+            // on a hidden sidebar was for anyway.
+            "toggle_sidebar" => FocusSidebar,
             "submit" => Submit,
             "cancel" => Cancel,
             "enter_insert" => EnterInsert,
@@ -112,7 +116,7 @@ impl Action {
             "next_session" => NextSession,
             "prev_session" => PrevSession,
             "toggle_inspector" => ToggleInspector,
-            "toggle_sidebar" => ToggleSidebar,
+            "toggle_expand" => ToggleExpand,
             "focus_prompt" => FocusPrompt,
             "focus_timeline" => FocusTimeline,
             "focus_sidebar" => FocusSidebar,
@@ -199,12 +203,15 @@ pub const SESSION_FALLBACK: &[StaticBinding] = &[
     Binding::stat(Code::Up, Mods::NONE, Action::PrevSession, "up"),
     Binding::stat(Code::Char('u'), Mods::ctrl(), Action::ScrollUp, "ctrl+u"),
     Binding::stat(Code::Enter, Mods::NONE, Action::OpenItem, "enter"),
-    Binding::stat(
-        Code::Char('h'),
-        Mods::ctrl(),
-        Action::ToggleSidebar,
-        "ctrl+h",
-    ),
+    Binding::stat(Code::Char('o'), Mods::NONE, Action::ToggleExpand, "o"),
+    // All three reach agent selection. These fallbacks are what actually ship
+    // the change: `config.yaml` is written once on first run and never
+    // migrated, so an existing user's file still says `focus_sidebar: "s"` and
+    // knows nothing about `h`. Fallbacks are consulted last, so a user who
+    // binds these keys themselves still wins.
+    Binding::stat(Code::Char('h'), Mods::NONE, Action::FocusSidebar, "h"),
+    Binding::stat(Code::Char('s'), Mods::NONE, Action::FocusSidebar, "s"),
+    Binding::stat(Code::Char('h'), Mods::ctrl(), Action::FocusSidebar, "ctrl+h"),
 ];
 
 pub fn fallback_bindings(scope: Scope) -> &'static [StaticBinding] {
@@ -332,7 +339,13 @@ mod tests {
 
     #[test]
     fn action_tags_round_trip() {
-        for tag in ["quit", "toggle_prompt_mode", "scroll_up", "cycle_agent_back"] {
+        for tag in [
+            "quit",
+            "toggle_prompt_mode",
+            "scroll_up",
+            "cycle_agent_back",
+            "focus_sidebar",
+        ] {
             let a = Action::from_tag(tag).expect("known tag");
             assert_eq!(a.as_tag(), tag);
         }
@@ -342,12 +355,31 @@ mod tests {
             Action::from_tag("cycle_model_back"),
             Some(Action::CycleAgentBack)
         );
-        assert_eq!(Action::ToggleSidebar.as_tag(), "toggle_sidebar");
+        // The sidebar stopped being hideable; the old tag now lands on the
+        // action that took its place. One-way, like `cycle_model`.
         assert_eq!(
             Action::from_tag("toggle_sidebar"),
-            Some(Action::ToggleSidebar)
+            Some(Action::FocusSidebar)
         );
         assert!(Action::from_tag("nope").is_none());
+    }
+
+    #[test]
+    fn the_session_fallbacks_carry_every_agent_selection_key() {
+        // `config.yaml` is written once and never migrated, so an existing
+        // user's file has no `h`. These fallbacks are the only thing that
+        // reaches them — without this the feature ships to nobody.
+        for key in [
+            Key::ch('h'),
+            Key::ch('s'),
+            Key::new(Code::Char('h'), Mods::ctrl()),
+        ] {
+            assert_eq!(
+                match_in_static(SESSION_FALLBACK, &key),
+                Some(Action::FocusSidebar),
+                "for {key:?}"
+            );
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ use super::composer::{
     prompt_cursor_move_up, prompt_key_cancels_history_recall, prompt_key_text_needs_normalization,
     HistoryDirection,
 };
+use super::timeline::timeline_entries;
 use super::{Focus, Mode, OverlayKind, PromptMode, State, TIMELINE_SCROLL_STEP};
 use crate::config::{Action, Config, Scope};
 use crate::key::{Code, Key};
@@ -83,6 +84,7 @@ pub fn owns_key_before_global(state: &State, key: &Key) -> bool {
         || key.is(Code::Char('a'))
         || key.is(Code::Char('d'))
         || key.is(Code::Char('c'))
+        || key.is(Code::Char('o'))
         || key.is(Code::Enter)
         || key.is(Code::Down)
         || key.is(Code::Up)
@@ -100,7 +102,7 @@ pub fn handle_key_with_history(
 ) -> Outcome {
     match state.mode {
         Mode::Insert => handle_insert_key(state, key, cfg, log),
-        Mode::Normal => handle_normal_key(state, key, cfg),
+        Mode::Normal => handle_normal_key(state, key, cfg, log),
     }
 }
 
@@ -152,8 +154,8 @@ fn handle_insert_key(state: &mut State, key: &Key, cfg: &Config, log: &[LogEntry
                 state.scroll = state.scroll.saturating_add(TIMELINE_SCROLL_STEP);
                 return Outcome::None;
             }
-            Some(Action::ToggleSidebar) => {
-                return handle_session_action(state, Action::ToggleSidebar);
+            Some(Action::FocusSidebar) => {
+                return handle_session_action(state, Action::FocusSidebar);
             }
             _ => {}
         }
@@ -272,13 +274,11 @@ fn handle_sidebar_search_key(state: &mut State, key: &Key) -> Outcome {
     Outcome::None
 }
 
-fn handle_normal_key(state: &mut State, key: &Key, cfg: &Config) -> Outcome {
+fn handle_normal_key(state: &mut State, key: &Key, cfg: &Config, log: &[LogEntry]) -> Outcome {
     if state.sidebar_search_active {
-        // Ctrl chords are shortcuts, not query text — the sidebar toggle has to
-        // work from inside its own search box too.
-        if key.mods.ctrl && cfg.lookup(Scope::Session, key) == Some(Action::ToggleSidebar) {
-            return handle_session_action(state, Action::ToggleSidebar);
-        }
+        // Every key is query text. There used to be a ctrl escape hatch here,
+        // for a sidebar that could vanish out from under the search box; the
+        // sidebar is permanent now, and `esc` already clears the query.
         return handle_sidebar_search_key(state, key);
     }
 
@@ -312,6 +312,22 @@ fn handle_normal_key(state: &mut State, key: &Key, cfg: &Config) -> Outcome {
         state.clear_pending_clear();
         return Outcome::None;
     }
+    // The timeline claims j/k only while it actually holds the focus; from
+    // anywhere else they keep driving the sidebar exactly as before.
+    if state.focus == Focus::Timeline {
+        let down = key.is(Code::Char('j')) || key.is(Code::Down);
+        let up = key.is(Code::Char('k')) || key.is(Code::Up);
+        if down || up {
+            // Structure only — the count does not depend on expansion or width.
+            let len = timeline_entries(log, &[], 0).len();
+            state.move_timeline_selection(if down { 1 } else { -1 }, len);
+            state.timeline_reveal = true;
+            return Outcome::None;
+        }
+        if cfg.lookup(Scope::Session, key) == Some(Action::ToggleExpand) {
+            return toggle_selected_expansion(state, log);
+        }
+    }
     if key.is(Code::Char('j')) || key.is(Code::Down) {
         move_sidebar(state, 1);
         return Outcome::None;
@@ -335,6 +351,24 @@ fn handle_normal_key(state: &mut State, key: &Key, cfg: &Config) -> Outcome {
         Some(action) => handle_session_action(state, action),
         None => Outcome::None,
     }
+}
+
+/// Open or close the selected row's body, if it has one to show.
+///
+/// Toggling requests a reveal for the same reason moving does: the viewport is
+/// anchored to the bottom, so a row that grows pushes itself up and out of view.
+fn toggle_selected_expansion(state: &mut State, log: &[LogEntry]) -> Outcome {
+    let Some(selected) = state.timeline_selected else {
+        return Outcome::None;
+    };
+    let entries = timeline_entries(log, &[], 0);
+    let Some(entry) = entries.get(selected).filter(|e| e.expandable()) else {
+        return Outcome::None;
+    };
+    debug_assert!(entry.kind == crate::state::LogKind::Tool);
+    state.toggle_expanded_tool(entry.log_index);
+    state.timeline_reveal = true;
+    Outcome::None
 }
 
 fn move_sidebar(state: &mut State, delta: i32) {
@@ -376,27 +410,15 @@ fn handle_session_action(state: &mut State, action: Action) -> Outcome {
         Action::NextSession => move_sidebar(state, 1),
         Action::PrevSession => move_sidebar(state, -1),
         Action::ToggleInspector => state.inspector_open = !state.inspector_open,
-        Action::ToggleSidebar => {
-            state.sidebar_open = !state.sidebar_open;
-            if state.sidebar_open {
-                // Opening lands you *in* the list, ready to pick an agent.
-                state.mode = Mode::Normal;
-                state.focus = Focus::Sidebar;
-            } else {
-                state.focus = Focus::Prompt;
-                // A hidden sidebar must not keep swallowing keys through the
-                // search branch of `handle_normal_key`. Dropping the query
-                // matches what escaping out of the search box does.
-                if state.sidebar_search_active {
-                    state.sidebar_search_active = false;
-                    state.sidebar_query.clear();
-                    state.sidebar_selected = 0;
-                }
-            }
-        }
         Action::FocusPrompt => state.focus = Focus::Prompt,
         Action::FocusTimeline => state.focus = Focus::Timeline,
-        Action::FocusSidebar => state.focus = Focus::Sidebar,
+        Action::FocusSidebar => {
+            // Lands you *in* the agent list, ready to pick one: `j`/`k` and
+            // `enter` have to work without an intervening `esc`, so this leaves
+            // Insert mode rather than focusing a pane that cannot be driven.
+            state.mode = Mode::Normal;
+            state.focus = Focus::Sidebar;
+        }
         // `scroll` counts rows from the bottom, so scrolling *down* (towards
         // the latest entry) decreases it.
         Action::ScrollDown => state.scroll = state.scroll.saturating_sub(TIMELINE_SCROLL_STEP),
@@ -414,6 +436,140 @@ mod tests {
 
     fn cfg() -> Config {
         crate::config::parse(crate::config::DEFAULT_YAML).unwrap()
+    }
+
+    fn write_log() -> Vec<LogEntry> {
+        vec![
+            LogEntry::new(0, LogKind::User, "go"),
+            LogEntry::new(1, LogKind::Tool, "Write — a.rs")
+                .with_meta("tool_use")
+                .with_payload(r#"{"file_path":"a.rs","content":"one\ntwo"}"#),
+        ]
+    }
+
+    /// Ctrl+H as the kitty keyboard protocol reports it: the Backspace key with
+    /// Ctrl held, rather than the legacy 0x08 byte.
+    fn kitty_ctrl_h() -> Key {
+        Key::from_crossterm(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Backspace,
+            crossterm::event::KeyModifiers::CONTROL,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn ctrl_h_jumps_to_agent_selection_in_both_modes_and_encodings() {
+        let cfg = cfg();
+        for key in [Key::new(Code::Char('h'), Mods::ctrl()), kitty_ctrl_h()] {
+            // Normal mode.
+            let mut s = State::new();
+            s.mode = Mode::Normal;
+            handle_key(&mut s, &key, &cfg);
+            assert_eq!(s.focus, Focus::Sidebar, "normal mode, {key:?}");
+
+            // And while typing, where the ctrl allowlist has to claim it —
+            // the whole reason a chord survives alongside the plain letters.
+            let mut s = State::new();
+            assert_eq!(s.mode, Mode::Insert);
+            handle_key(&mut s, &key, &cfg);
+            assert_eq!(s.focus, Focus::Sidebar, "insert mode, {key:?}");
+            assert_eq!(s.mode, Mode::Normal, "and `j`/`k` work immediately");
+            assert!(s.prompt.is_empty(), "and it never reaches the composer");
+        }
+    }
+
+    #[test]
+    fn plain_backspace_still_edits_the_prompt() {
+        let cfg = cfg();
+        let mut s = State::new();
+        type_ascii(&mut s, &cfg, "hi");
+        handle_key(&mut s, &Key::new(Code::Backspace, Mods::NONE), &cfg);
+        assert_eq!(s.prompt.as_str(), "h");
+        assert_eq!(s.focus, Focus::Prompt, "and does not jump to the sidebar");
+        assert_eq!(s.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn h_jumps_to_agent_selection_from_normal_mode() {
+        let cfg = cfg();
+        let log = write_log();
+        let mut s = State::new();
+        s.mode = Mode::Normal;
+        s.focus = Focus::Timeline;
+
+        handle_key_with_history(&mut s, &Key::ch('h'), &cfg, &log);
+        assert_eq!(s.focus, Focus::Sidebar);
+
+        // `j`/`k` drive the list straight away, with no intervening `esc`.
+        handle_key_with_history(&mut s, &Key::ch('j'), &cfg, &log);
+        handle_key_with_history(&mut s, &Key::ch('j'), &cfg, &log);
+        assert_eq!(s.sidebar_selected, 2);
+        assert_eq!(
+            handle_key_with_history(&mut s, &Key::new(Code::Enter, Mods::NONE), &cfg, &log),
+            Outcome::SidebarActivate
+        );
+    }
+
+    #[test]
+    fn h_still_types_in_the_composer() {
+        // The one regression a single-letter binding can cause.
+        let cfg = cfg();
+        let mut s = State::new();
+        type_ascii(&mut s, &cfg, "hush");
+        assert_eq!(s.prompt.as_str(), "hush");
+        assert_eq!(s.focus, Focus::Prompt);
+    }
+
+    #[test]
+    fn jk_move_the_timeline_selection_only_while_it_holds_the_focus() {
+        let cfg = cfg();
+        let log = write_log();
+        let mut state = State::new();
+        state.mode = Mode::Normal;
+
+        // From the prompt, j still drives the sidebar and takes the focus.
+        handle_key_with_history(&mut state, &Key::ch('j'), &cfg, &log);
+        assert_eq!(state.focus, Focus::Sidebar);
+        assert_eq!(state.timeline_selected, None);
+
+        state.focus = Focus::Timeline;
+        handle_key_with_history(&mut state, &Key::ch('j'), &cfg, &log);
+        assert_eq!(state.focus, Focus::Timeline, "the timeline keeps the focus");
+        assert_eq!(state.timeline_selected, Some(1), "from the last entry");
+        assert!(state.timeline_reveal);
+
+        handle_key_with_history(&mut state, &Key::ch('k'), &cfg, &log);
+        assert_eq!(state.timeline_selected, Some(0));
+    }
+
+    #[test]
+    fn o_toggles_the_selected_rows_body_by_log_index() {
+        let cfg = cfg();
+        let log = write_log();
+        let mut state = State::new();
+        state.mode = Mode::Normal;
+        state.focus = Focus::Timeline;
+        state.timeline_selected = Some(1);
+
+        handle_key_with_history(&mut state, &Key::ch('o'), &cfg, &log);
+        assert_eq!(state.expanded_tools, vec![1], "the tool's log index");
+        assert!(state.timeline_reveal, "growing a row must reveal it");
+
+        handle_key_with_history(&mut state, &Key::ch('o'), &cfg, &log);
+        assert!(state.expanded_tools.is_empty(), "and toggles back shut");
+    }
+
+    #[test]
+    fn o_on_a_row_with_nothing_to_expand_does_nothing() {
+        let cfg = cfg();
+        let log = write_log();
+        let mut state = State::new();
+        state.mode = Mode::Normal;
+        state.focus = Focus::Timeline;
+        state.timeline_selected = Some(0); // the user entry
+
+        handle_key_with_history(&mut state, &Key::ch('o'), &cfg, &log);
+        assert!(state.expanded_tools.is_empty());
     }
 
     fn type_ascii(state: &mut State, cfg: &Config, text: &str) {
@@ -452,46 +608,21 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_h_toggles_the_sidebar_and_moves_focus_with_it() {
+    fn ctrl_h_from_the_composer_lands_in_the_agent_list() {
         let cfg = cfg();
         let mut s = State::new();
         type_ascii(&mut s, &cfg, "draft");
 
-        // Closing from the composer leaves the draft alone.
         assert_eq!(handle_key(&mut s, &ctrl_h(), &cfg), Outcome::None);
-        assert!(!s.sidebar_open);
-        assert_eq!(s.focus, Focus::Prompt);
-        assert_eq!(s.prompt.as_str(), "draft");
-
-        // Re-opening lands in the list, ready to pick an agent.
-        assert_eq!(handle_key(&mut s, &ctrl_h(), &cfg), Outcome::None);
-        assert!(s.sidebar_open);
         assert_eq!(s.mode, Mode::Normal);
         assert_eq!(s.focus, Focus::Sidebar);
-        assert_eq!(s.prompt.as_str(), "draft");
+        assert_eq!(s.prompt.as_str(), "draft", "the draft is left alone");
 
         // And `enter` opens the selection without an intervening `s`.
         assert_eq!(
             handle_key(&mut s, &Key::new(Code::Enter, Mods::NONE), &cfg),
             Outcome::SidebarActivate
         );
-    }
-
-    #[test]
-    fn closing_the_sidebar_ends_its_search() {
-        let cfg = cfg();
-        let mut s = State::new();
-        handle_key(&mut s, &Key::new(Code::Escape, Mods::NONE), &cfg);
-        handle_key(&mut s, &Key::ch('/'), &cfg);
-        type_ascii(&mut s, &cfg, "auth");
-        assert!(s.sidebar_search_active);
-        assert_eq!(s.sidebar_query.as_str(), "auth");
-
-        handle_key(&mut s, &ctrl_h(), &cfg);
-        assert!(!s.sidebar_open);
-        assert!(!s.sidebar_search_active);
-        assert_eq!(s.sidebar_query.as_str(), "");
-        assert_eq!(s.focus, Focus::Prompt);
     }
 
     #[test]
@@ -673,8 +804,9 @@ mod tests {
         let mut s = State::new();
         s.mode = Mode::Normal;
         handle_key(&mut s, &Key::ch('/'), &cfg);
-        type_ascii(&mut s, &cfg, "jkadc?q/");
-        assert_eq!(s.sidebar_query.as_str(), "jkadc?q/");
+        // `h` included: it is a shortcut outside the box, query text inside.
+        type_ascii(&mut s, &cfg, "jkadch?q/");
+        assert_eq!(s.sidebar_query.as_str(), "jkadch?q/");
         assert_eq!(s.sidebar_selected, 0);
 
         // Arrows still navigate.
@@ -794,6 +926,13 @@ mod tests {
         }
         assert!(owns_key_before_global(&s, &Key::new(Code::Enter, Mods::NONE)));
         assert!(!owns_key_before_global(&s, &Key::ch('q')), "q quits");
+        // `h` is keymap-driven, like `p`/`t`/`s`, so it must reach the session
+        // keymap rather than being claimed early. Global binds no `h`, so this
+        // is exactly what makes it work in Normal mode and type in Insert.
+        assert!(
+            !owns_key_before_global(&s, &Key::ch('h')),
+            "h reaches the session keymap"
+        );
         assert!(!owns_key_before_global(
             &s,
             &Key::new(Code::Char('c'), Mods::ctrl())

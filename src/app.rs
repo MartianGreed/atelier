@@ -460,12 +460,27 @@ fn handle_mouse(app: &mut App, m: &MouseEvent) {
             let Some(sess) = app.current_session() else {
                 return;
             };
-            let entries = session::timeline::timeline_entries(&sess.log);
+            // The geometry recorded by the frame that was drawn, so the hit
+            // test measures exactly the rows the user clicked on.
+            let entries = session::timeline::timeline_entries(
+                &sess.log,
+                &app.ss.expanded_tools,
+                hit.content_w,
+            );
             let content_row = hit.vp.top.saturating_add(m.row - b.y);
             let Some(i) = session::timeline::entry_at_row(&entries, hit.content_w, content_row)
             else {
                 return;
             };
+            // Select without stealing focus, so clicking while typing does not
+            // pull the user out of the composer.
+            app.ss.timeline_selected = Some(i);
+            // A row with a body to show toggles it; every other row still copies.
+            if entries[i].expandable() {
+                app.ss.toggle_expanded_tool(entries[i].log_index);
+                app.ss.timeline_reveal = true;
+                return;
+            }
             let text = session::timeline::entry_copy_text(&entries[i]);
             if text.is_empty() {
                 return;

@@ -46,6 +46,10 @@ pub struct StreamEvent {
     pub kind: LogKind,
     pub text: String,
     pub meta: String,
+    /// A file-mutating tool call's raw input JSON, kept so the timeline can
+    /// expand it into a code block or a diff. Empty for everything else —
+    /// [`tool_summary`] deliberately keeps only a one-line excerpt.
+    pub payload: String,
 }
 
 impl StreamEvent {
@@ -54,7 +58,13 @@ impl StreamEvent {
             kind,
             text: text.into(),
             meta: meta.into(),
+            payload: String::new(),
         }
+    }
+
+    fn with_payload(mut self, payload: String) -> Self {
+        self.payload = payload;
+        self
     }
 }
 
@@ -713,16 +723,85 @@ impl LineHandler for GenericText {
 // ─── Tool summaries ───────────────────────────────────────────────────────
 
 fn make_tool_event(root: &Value, meta: &str) -> Option<StreamEvent> {
+    let payload = root.as_object().map(tool_payload).unwrap_or_default();
     let summary = tool_summary(root);
     if !summary.is_empty() {
-        return Some(StreamEvent::new(LogKind::Tool, summary, meta));
+        return Some(StreamEvent::new(LogKind::Tool, summary, meta).with_payload(payload));
     }
     let text = extract_text(root).unwrap_or_default();
     if text.is_empty() {
         None
     } else {
-        Some(StreamEvent::new(LogKind::Tool, text, meta))
+        Some(StreamEvent::new(LogKind::Tool, text, meta).with_payload(payload))
     }
+}
+
+/// The tool's name, by the key each backend spells it with.
+fn tool_name_of(obj: &Object) -> Option<&str> {
+    ["tool_name", "toolName", "name", "command"]
+        .iter()
+        .find_map(|k| {
+            obj.get(*k)
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+        })
+}
+
+/// The tool's argument object, by the key each backend spells it with.
+fn tool_input_of(obj: &Object) -> Option<&Value> {
+    ["input", "arguments", "args", "parameters", "params"]
+        .iter()
+        .find_map(|k| obj.get(*k))
+}
+
+/// Tools whose input is worth keeping whole, because the timeline can render it
+/// as a code block or a diff. Everything else keeps only its summary line.
+const MUTATING_TOOLS: &[&str] = &[
+    "write",
+    "write_file",
+    "create_file",
+    "edit",
+    "edit_file",
+    "multiedit",
+    "multi_edit",
+    "str_replace",
+    "str_replace_editor",
+    "notebookedit",
+    "notebook_edit",
+    "apply_patch",
+    "applypatch",
+    "patch",
+];
+
+/// Above this a payload is dropped and the row degrades to its summary line.
+/// A sanity valve, not a UX limit: payloads are held in memory for the life of
+/// the session, so one pathological input must not pin megabytes.
+const TOOL_PAYLOAD_MAX_BYTES: usize = 256 * 1024;
+
+fn is_mutating_tool(name: &str) -> bool {
+    MUTATING_TOOLS.iter().any(|t| name.eq_ignore_ascii_case(t))
+}
+
+/// A file-mutating tool call's input, re-serialized verbatim.
+///
+/// Stored raw rather than wrapped: the tool name already travels in the log
+/// entry's meta, and the renderer dispatches on the input's *shape*, so an
+/// envelope would buy nothing.
+fn tool_payload(obj: &Object) -> String {
+    let Some(name) = tool_name_of(obj) else {
+        return String::new();
+    };
+    if !is_mutating_tool(name) {
+        return String::new();
+    }
+    let Some(input) = tool_input_of(obj).filter(|v| v.is_object()) else {
+        return String::new();
+    };
+    let json = input.to_string();
+    if json.len() > TOOL_PAYLOAD_MAX_BYTES {
+        return String::new();
+    }
+    json
 }
 
 /// Render a tool call as `"<name> — <detail>"`.
@@ -733,15 +812,12 @@ fn tool_summary(root: &Value) -> String {
         None => return out,
     };
 
-    for key in ["tool_name", "toolName", "name", "command"] {
-        if let Some(name) = obj.get(key).and_then(Value::as_str) {
-            if !name.is_empty() {
-                append_collapsed_excerpt(&mut out, name, TOOL_NAME_MAX_BYTES);
-                break;
-            }
-        }
+    if let Some(name) = tool_name_of(obj) {
+        append_collapsed_excerpt(&mut out, name, TOOL_NAME_MAX_BYTES);
     }
 
+    // Each key is tried in turn: an `input` that yields nothing (an empty
+    // object) must still fall through to `arguments` and the rest.
     for key in ["input", "arguments", "args", "parameters", "params"] {
         if let Some(v) = obj.get(key) {
             if append_tool_value_excerpt(&mut out, v) {
@@ -1019,6 +1095,67 @@ mod tests {
         assert_eq!(e.kind, LogKind::Tool);
         assert_eq!(e.text, "Read — src/main.zig");
         assert_eq!(e.meta, "tool_use");
+    }
+
+    #[test]
+    fn a_file_mutating_tool_keeps_its_whole_input_as_a_payload() {
+        // The summary is still the one-line excerpt; the payload is what the
+        // timeline needs to expand the row, and `content` never reaches it
+        // through `text` because the excerpt stops at the path.
+        let e = claude(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"/tmp/x.rs","content":"fn main() {}\n"}}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(e.text, "Write — /tmp/x.rs");
+        assert!(e.payload.contains(r#""content""#));
+        assert!(e.payload.contains("fn main()"));
+    }
+
+    #[test]
+    fn a_read_only_tool_carries_no_payload() {
+        // Only tools the timeline can render as code or a diff are worth
+        // holding in memory for the life of the session.
+        for line in [
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"src/main.rs"}}]}}"#,
+        ] {
+            assert!(claude(line).unwrap().payload.is_empty(), "for {line}");
+        }
+    }
+
+    #[test]
+    fn tool_names_match_case_insensitively_across_backends() {
+        // opencode spells it `edit`, claude spells it `Edit`.
+        let e = claude(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"edit","input":{"file_path":"a.rs","old_string":"a","new_string":"b"}}]}}"#,
+        )
+        .unwrap();
+        assert!(e.payload.contains(r#""old_string""#));
+    }
+
+    #[test]
+    fn an_oversized_tool_input_falls_back_to_the_summary_row() {
+        let huge = "x".repeat(TOOL_PAYLOAD_MAX_BYTES + 1);
+        let line = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Write","input":{{"file_path":"big.txt","content":"{huge}"}}}}]}}}}"#
+        );
+        let e = claude(&line).unwrap();
+        assert_eq!(e.text, "Write — big.txt", "the row still renders");
+        assert!(e.payload.is_empty(), "but the payload is dropped");
+    }
+
+    #[test]
+    fn generic_backend_tool_events_carry_payloads_too() {
+        let e = parse_stream_json(
+            StructuredMode::Generic,
+            r#"{"type":"tool_execution_start","tool_name":"write","input":{"path":"a.txt","content":"hi"}}"#,
+        )
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+        assert_eq!(e.kind, LogKind::Tool);
+        assert!(e.payload.contains(r#""content""#));
     }
 
     #[test]

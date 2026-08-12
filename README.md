@@ -96,17 +96,19 @@ Defaults shown; every binding is rebindable (see [Configuration](#configuration)
 | `a` | create sub-session | `d` | delete session |
 | `c` | clear session | `/` | search sessions |
 | `j`/`k` | next/prev session | `I` | toggle inspector |
-| `Ctrl+H` | toggle the project/agent sidebar | `p` / `t` / `s` | focus prompt / timeline / sidebar |
+| `h` / `s` | jump to agent selection | `p` / `t` | focus prompt / timeline |
 | `Ctrl+D`/`Ctrl+U` | scroll timeline | | |
 
-`Ctrl+H` opens the sidebar and drops you straight into it in normal mode, so
-`j`/`k` and `Enter` pick an agent right away; pressing it again hides the pane
-and returns focus to the composer. It works while typing.
+`h` drops you straight into the agent sidebar in normal mode, so `j`/`k` and
+`Enter` pick an agent right away. `s` does the same. The sidebar is always
+visible — there is nothing to open or close.
 
-> `Ctrl+H` is indistinguishable from `Backspace` unless the terminal speaks the
-> kitty keyboard protocol (Ghostty, Kitty, WezTerm, recent iTerm2 — atelier
-> negotiates it at startup and warns if it cannot). On terminals without it,
-> rebind `toggle_sidebar` to something else.
+> `Ctrl+H` is bound to the same thing, and is the one that also works *while
+> typing*, since a plain letter would just be typed. It is the least reliable
+> spelling, though: `Ctrl+H` shares a byte with `Backspace` (atelier folds both
+> encodings, so that part is handled), but tmux configs such as
+> `vim-tmux-navigator` bind `C-h` to pane navigation and never pass it through.
+> `h` and `s` work everywhere. To rebind, edit `focus_sidebar`.
 
 **Slash commands** (typed in the composer): `/plan <task>` · `/model` · `/clear`
 

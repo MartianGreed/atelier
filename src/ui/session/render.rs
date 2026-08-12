@@ -6,10 +6,10 @@ use ratatui::text::Span;
 use super::markdown::{MarkdownKind, MarkdownLine};
 use super::sidebar::{build_sidebar_rows, clamp_sidebar_selection, SidebarRow};
 use super::timeline::{
-    busy_status_label, entry_display_lines, format_time_of_day, height_of, is_error_timeline_entry,
-    timeline_content_height, timeline_entries, timeline_entry_visibility, timeline_label,
-    timeline_viewport, tool_inline_summary, TimelineEntry, TimelineHit, CONTENT_X, RAIL_COL,
-    TIME_COL,
+    busy_status_label, entry_at_row, entry_display_lines, entry_is_boxed, entry_span,
+    format_time_of_day, height_of, is_error_timeline_entry, scroll_to_reveal, timeline_entries,
+    timeline_entry_visibility, timeline_label, timeline_viewport, tool_inline_summary,
+    TimelineEntry, TimelineHit, CONTENT_X, RAIL_COL, TIME_COL,
 };
 use super::{
     compute_session_layout, prompt_layout_metrics, Focus, Mode, OverlayKind, PromptMode,
@@ -38,6 +38,9 @@ struct Visual {
 }
 
 fn visual_for(entry: &TimelineEntry, p: &Palette) -> Visual {
+    // `boxed` always comes from `entry_is_boxed` so the measuring and painting
+    // sides cannot drift apart; only the colours vary per kind here.
+    let boxed = entry_is_boxed(entry.kind);
     if is_error_timeline_entry(entry) {
         return Visual {
             dot: p.err,
@@ -45,7 +48,7 @@ fn visual_for(entry: &TimelineEntry, p: &Palette) -> Visual {
             body_fg: p.text,
             card_bg: p.terminal_bg,
             border: p.terminal_border,
-            boxed: true,
+            boxed,
             italic: false,
         };
     }
@@ -56,7 +59,7 @@ fn visual_for(entry: &TimelineEntry, p: &Palette) -> Visual {
             body_fg: p.text,
             card_bg: p.surface,
             border: p.border,
-            boxed: true,
+            boxed,
             italic: false,
         },
         LogKind::Agent => Visual {
@@ -65,7 +68,7 @@ fn visual_for(entry: &TimelineEntry, p: &Palette) -> Visual {
             body_fg: p.text,
             card_bg: p.terminal_bg,
             border: p.terminal_border,
-            boxed: true,
+            boxed,
             italic: false,
         },
         LogKind::Tool => Visual {
@@ -74,7 +77,7 @@ fn visual_for(entry: &TimelineEntry, p: &Palette) -> Visual {
             body_fg: p.dim,
             card_bg: p.bg,
             border: p.border,
-            boxed: false,
+            boxed,
             italic: false,
         },
         LogKind::Complete => Visual {
@@ -83,7 +86,7 @@ fn visual_for(entry: &TimelineEntry, p: &Palette) -> Visual {
             body_fg: p.text,
             card_bg: p.surface_select,
             border: p.border,
-            boxed: true,
+            boxed,
             italic: false,
         },
         LogKind::Reasoning => Visual {
@@ -92,7 +95,7 @@ fn visual_for(entry: &TimelineEntry, p: &Palette) -> Visual {
             body_fg: p.muted,
             card_bg: p.bg,
             border: p.border,
-            boxed: false,
+            boxed,
             italic: true,
         },
     }
@@ -122,7 +125,6 @@ pub fn render(
         root.width(),
         root.height(),
         state.inspector_open,
-        state.sidebar_open,
         state.wants_prompt_context(),
         hard_lines,
     );
@@ -132,7 +134,6 @@ pub fn render(
         root.width(),
         root.height(),
         state.inspector_open,
-        state.sidebar_open,
         state.wants_prompt_context(),
         visual_lines,
     );
@@ -379,7 +380,7 @@ fn draw_footer(foot: &mut Pane<'_>, cfg: &Config, skin: &Skin, state: &State, bu
 
     let hint = match (state.mode, state.focus, busy) {
         (Mode::Normal, Focus::Sidebar, _) => {
-            "[j/k] agents    [enter] open    [ctrl+h] hide    [/] search    [a] new agent    [c] clear    [d] delete    [i] insert".to_string()
+            "[j/k] agents    [enter] open    [/] search    [a] new agent    [c] clear    [d] delete    [i] insert".to_string()
         }
         (Mode::Insert, _, true) => {
             "[esc] normal    [esc esc] cancel request    [enter] run    [ctrl+j] newline    [ctrl+h] agents    [ctrl+u/d] scroll".to_string()
@@ -387,8 +388,11 @@ fn draw_footer(foot: &mut Pane<'_>, cfg: &Config, skin: &Skin, state: &State, bu
         (Mode::Insert, _, false) => {
             "[esc] normal    [ctrl+c] normal    [enter] run    [ctrl+j] newline    [ctrl+h] agents    [ctrl+u/d] scroll".to_string()
         }
+        (Mode::Normal, Focus::Timeline, _) => {
+            "[j/k] rows    [o] expand    [h] agents    [/] search    [i] insert    [esc] back".to_string()
+        }
         (Mode::Normal, _, _) => format!(
-            "[ctrl+h] agents    [/] search    [j/k] move    [i] insert    [enter] open    [{new_session}] new session    [esc] back"
+            "[h] agents    [/] search    [j/k] move    [i] insert    [enter] open    [{new_session}] new session    [esc] back"
         ),
     };
     foot.print(&[Span::styled(hint, st(p.dim, p.surface))], 2, row);
@@ -632,7 +636,10 @@ fn draw_timeline(
         return;
     }
     let p = &skin.p;
-    let entries = timeline_entries(&session.log);
+    // Geometry first: an expanded tool row's body is built at the width it will
+    // be drawn at, so `content_w` has to be known before the entries are.
+    let content_w = tl.width().saturating_sub(CONTENT_X + 4);
+    let entries = timeline_entries(&session.log, &state.expanded_tools, content_w);
 
     tl.print(
         &[
@@ -652,7 +659,6 @@ fn draw_timeline(
     tl.print_right(&tabs, 1, tabs_w + 4);
     hline(tl, 2, p.border, p.bg);
 
-    let content_w = tl.width().saturating_sub(CONTENT_X + 4);
     if content_w < 10 {
         return;
     }
@@ -666,8 +672,21 @@ fn draw_timeline(
     };
     let entries_h = viewport_h - loader_h;
 
-    let total_h = timeline_content_height(&entries, content_w);
+    // Measured once and reused by the total, the reveal and the draw loop, so
+    // the three cannot disagree about where a row starts.
+    let heights: Vec<u16> = entries.iter().map(|e| height_of(e, content_w)).collect();
+    let total_h = heights.iter().enumerate().fold(0u16, |acc, (i, h)| {
+        let acc = acc.saturating_add(*h);
+        // A blank row separates entries, but never trails the last one.
+        if i + 1 < heights.len() {
+            acc.saturating_add(1)
+        } else {
+            acc
+        }
+    });
     super::timeline::clamp_timeline_scroll_rows(&mut state.scroll, total_h, entries_h);
+
+    update_timeline_selection(state, &entries, content_w, total_h, entries_h);
     let vp = timeline_viewport(total_h, entries_h, state.scroll);
 
     // Position indicator.
@@ -688,12 +707,23 @@ fn draw_timeline(
             vp,
             content_w,
         });
+        let selectable = state.mode == Mode::Normal && state.focus == Focus::Timeline;
         let mut row: u16 = 0;
         for (i, entry) in entries.iter().enumerate() {
-            let block_h = height_of(entry, content_w);
+            let block_h = heights[i];
             if let Some(vis) = timeline_entry_visibility(row, block_h, vp) {
                 let mut block = body.child(0, vis.draw_y, body.width(), vis.height);
-                draw_entry(&mut block, skin, entry, session, content_w, vis.clip_top, block_h);
+                let selected = selectable && state.timeline_selected == Some(i);
+                draw_entry(
+                    &mut block,
+                    skin,
+                    entry,
+                    session,
+                    content_w,
+                    vis.clip_top,
+                    block_h,
+                    selected,
+                );
             }
             row = row.saturating_add(block_h);
             if i + 1 < entries.len() {
@@ -727,6 +757,48 @@ fn draw_timeline(
     }
 }
 
+/// Establish, clamp and reveal the timeline selection for this frame.
+///
+/// The selection is deliberately *not* defaulted to the newest entry: someone
+/// who has scrolled back through history and then focuses the timeline would
+/// have the viewport yanked to the bottom. It starts from whatever is already
+/// on screen instead, which never moves the view.
+fn update_timeline_selection(
+    state: &mut State,
+    entries: &[TimelineEntry],
+    content_w: u16,
+    total_h: u16,
+    entries_h: u16,
+) {
+    if entries.is_empty() {
+        state.timeline_selected = None;
+        state.timeline_reveal = false;
+        return;
+    }
+    if state.focus == Focus::Timeline && state.timeline_selected.is_none() {
+        let vp = timeline_viewport(total_h, entries_h, state.scroll);
+        state.timeline_selected =
+            Some(entry_at_row(entries, content_w, vp.top).unwrap_or(entries.len() - 1));
+    }
+    // The tail can shrink as entries merge, so a held index must be re-clamped.
+    if let Some(sel) = state.timeline_selected {
+        state.timeline_selected = Some(sel.min(entries.len() - 1));
+    }
+
+    if !state.timeline_reveal {
+        return;
+    }
+    state.timeline_reveal = false;
+    // Expanding a row grows the content above the bottom anchor, pushing the
+    // row itself out of view — so a toggle reveals as well as a move does.
+    if let Some((start, h)) = state
+        .timeline_selected
+        .and_then(|sel| entry_span(entries, content_w, sel))
+    {
+        state.scroll = scroll_to_reveal(total_h, entries_h, state.scroll, start, h);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_entry(
     block: &mut Pane<'_>,
@@ -736,47 +808,56 @@ fn draw_entry(
     content_w: u16,
     clip_top: u16,
     full_h: u16,
+    selected: bool,
 ) {
     let p = &skin.p;
     let v = visual_for(entry, p);
+    // The selection tints the label row only, so cards and their borders — laid
+    // out by `height_of` — are untouched by it.
+    let row_bg = if selected { p.surface_select } else { p.bg };
+
+    // The selection tint goes down before anything else, so the rail dot and
+    // the label are painted on top of it rather than erased by it.
+    if selected && clip_top == 0 {
+        for cx in TIME_COL..block.width() {
+            block.write_cell(cx, 0, " ", bg_only(row_bg));
+        }
+    }
 
     // Rail.
     for r in 0..block.height() {
         let absolute = clip_top + r;
-        let (glyph, color) = if absolute == 0 {
-            (skin.g.dot_filled, v.dot)
+        let (glyph, color, bg) = if absolute == 0 {
+            (skin.g.dot_filled, v.dot, row_bg)
         } else {
-            ("│", p.inactive)
+            ("│", p.inactive, p.bg)
         };
-        block.write_cell(RAIL_COL, r, glyph, st(color, p.bg));
+        block.write_cell(RAIL_COL, r, glyph, st(color, bg));
     }
 
     // Label row.
     if clip_top == 0 {
+        if selected {
+            block.write_cell(
+                CONTENT_X - 2,
+                0,
+                skin.g.chevron_right,
+                st(p.accent_purple, row_bg),
+            );
+        }
         block.print(
             &[Span::styled(
                 format_time_of_day(entry.timestamp_ms),
-                st(p.label, p.bg),
+                st(p.label, row_bg),
             )],
             TIME_COL,
             0,
         );
         let label = timeline_label(entry.kind, &session.backend);
-        let mut x = block.print(&[Span::styled(label, stb(v.label_fg, p.bg))], CONTENT_X, 0);
+        let mut x = block.print(&[Span::styled(label, stb(v.label_fg, row_bg))], CONTENT_X, 0);
 
         if entry.kind == LogKind::Tool {
-            let summary = tool_inline_summary(entry);
-            let avail = block.width().saturating_sub(x + 2);
-            if avail > 0 && !summary.is_empty() {
-                block.print(
-                    &[Span::styled(
-                        clip_codepoints(&summary, avail),
-                        st(v.body_fg, p.bg),
-                    )],
-                    x + 1,
-                    0,
-                );
-            }
+            draw_tool_label_row(block, skin, entry, &v, x, row_bg);
         } else if !entry.meta.is_empty() && entry.meta != INLINE_STREAM_META {
             // `stream_chunk` is the coalescing marker, not something the user
             // needs told beside every streamed reply.
@@ -785,12 +866,13 @@ fn draw_entry(
             } else {
                 p.dim
             };
-            x = block.print(&[Span::styled("  · ", st(p.border, p.bg))], x, 0);
-            block.print(&[Span::styled(&*entry.meta, st(meta_fg, p.bg))], x, 0);
+            x = block.print(&[Span::styled("  · ", st(p.border, row_bg))], x, 0);
+            block.print(&[Span::styled(&*entry.meta, st(meta_fg, row_bg))], x, 0);
         }
     }
 
-    if entry.kind == LogKind::Tool {
+    // A collapsed tool row is the whole row; only an expanded one has a body.
+    if entry.kind == LogKind::Tool && !entry.expanded {
         return;
     }
 
@@ -839,6 +921,53 @@ fn draw_entry(
         }
         draw_markdown_line(block, skin, line, body_x, r, body_w, &v);
         r += 1;
+    }
+}
+
+/// A tool row's summary, and the badge announcing what expanding it would show.
+///
+/// The badge is right-aligned so the counts land in a stable column the eye can
+/// scan, with the variable-length summary clipping against it rather than
+/// pushing it around. A row with nothing to expand reserves nothing and draws
+/// exactly as it did before any of this existed.
+fn draw_tool_label_row(
+    block: &mut Pane<'_>,
+    skin: &Skin,
+    entry: &TimelineEntry,
+    v: &Visual,
+    x: u16,
+    row_bg: ratatui::style::Color,
+) {
+    let p = &skin.p;
+    let badge = if entry.expandable() {
+        let chevron = if entry.expanded {
+            skin.g.chevron_down
+        } else {
+            skin.g.chevron_right
+        };
+        format!("{chevron} {}", entry.change_badge)
+    } else {
+        String::new()
+    };
+    let badge_w = width(&badge);
+    // Line the badge up with the right edge every card's border sits on.
+    let reserve = if badge_w > 0 { badge_w + 5 } else { 0 };
+
+    let summary = tool_inline_summary(entry);
+    let avail = block.width().saturating_sub(x + 2 + reserve);
+    if avail > 0 && !summary.is_empty() {
+        block.print(
+            &[Span::styled(
+                clip_codepoints(&summary, avail),
+                st(v.body_fg, row_bg),
+            )],
+            x + 1,
+            0,
+        );
+    }
+    if badge_w > 0 {
+        let fg = if entry.expanded { p.accent_purple } else { p.label };
+        block.print_right(&[Span::styled(badge, st(fg, row_bg))], 0, badge_w + 4);
     }
 }
 
@@ -1396,32 +1525,77 @@ mod tests {
         assert!(!out.contains("tokens 12480"));
     }
 
-    #[test]
-    fn toggling_the_sidebar_removes_and_restores_the_project_list() {
-        let session = session_with(vec![LogEntry::new(1, LogKind::User, "hello")]);
-        let mut state = State::new();
-
-        let open = render_lines(180, 48, &mut state, &session, false).join("\n");
-        assert!(open.contains("Projects"), "the project list header is drawn");
-        assert!(open.contains("~/code/sqlv"));
-
-        state.sidebar_open = false;
-        let closed = render_lines(180, 48, &mut state, &session, false).join("\n");
-        assert!(!closed.contains("Projects"), "the whole pane is gone");
-        assert!(closed.contains("Activity"), "the inspector is untouched");
-
-        state.sidebar_open = true;
-        let reopened = render_lines(180, 48, &mut state, &session, false).join("\n");
-        assert_eq!(reopened, open, "toggling back is lossless");
+    fn write_tool_log() -> Vec<LogEntry> {
+        vec![
+            LogEntry::new(1, LogKind::User, "write it"),
+            LogEntry::new(2, LogKind::Tool, "Write — Dockerfile")
+                .with_meta("tool_use")
+                .with_payload(r#"{"file_path":"Dockerfile","content":"FROM oven/bun:1\nWORKDIR /app"}"#),
+        ]
     }
 
     #[test]
-    fn an_open_sidebar_still_draws_on_a_narrow_terminal() {
-        // Below the old 84-column breakpoint the pane used to disappear.
-        let session = session_with(vec![LogEntry::new(1, LogKind::User, "hello")]);
+    fn a_collapsed_tool_row_advertises_what_expanding_would_show() {
+        let session = session_with(write_tool_log());
         let mut state = State::new();
-        let all = render_lines(70, 30, &mut state, &session, false).join("\n");
-        assert!(all.contains("Projects"));
+        let out = render_lines(180, 48, &mut state, &session, false).join("\n");
+        assert!(out.contains("Write - Dockerfile"), "{out}");
+        assert!(out.contains("2 lines"), "the badge is drawn: {out}");
+        assert!(
+            !out.contains("FROM oven/bun"),
+            "but the body stays collapsed: {out}"
+        );
+    }
+
+    #[test]
+    fn an_expanded_tool_row_draws_its_content_beneath_the_summary() {
+        let session = session_with(write_tool_log());
+        let mut state = State::new();
+        state.expanded_tools = vec![1]; // the tool's log index
+        let lines = render_lines(180, 48, &mut state, &session, false);
+        let out = lines.join("\n");
+        assert!(out.contains("FROM oven/bun:1"), "{out}");
+        assert!(out.contains("WORKDIR /app"), "{out}");
+
+        let summary = lines.iter().position(|l| l.contains("Write - Dockerfile"));
+        let body = lines.iter().position(|l| l.contains("FROM oven/bun:1"));
+        assert!(summary < body, "the body follows the summary row");
+    }
+
+    #[test]
+    fn a_tool_row_with_no_payload_renders_exactly_as_before() {
+        // Sessions reopened from disk have no payloads; they must be untouched.
+        let bare = session_with(vec![
+            LogEntry::new(1, LogKind::User, "run it"),
+            LogEntry::new(2, LogKind::Tool, "Bash — cargo test").with_meta("tool_use"),
+        ]);
+        let mut state = State::new();
+        let lines = render_lines(180, 48, &mut state, &bare, false);
+        let row = lines
+            .iter()
+            .find(|l| l.contains("Bash - cargo test"))
+            .expect("the tool row is drawn");
+        // The badge reserves nothing, so no chevron and no count appear.
+        assert!(!row.contains('›'), "{row:?}");
+        assert!(!row.contains('▾'), "{row:?}");
+        assert!(!row.contains("lines"), "{row:?}");
+    }
+
+    #[test]
+    fn the_project_list_is_always_drawn() {
+        // The sidebar is permanent — there is no longer any state that can
+        // take it away, at any width. Below the 84-column breakpoint it
+        // narrows rather than disappearing.
+        let session = session_with(vec![LogEntry::new(1, LogKind::User, "hello")]);
+        for (w, h) in [(180u16, 48u16), (70, 30)] {
+            let mut state = State::new();
+            let out = render_lines(w, h, &mut state, &session, false).join("\n");
+            assert!(out.contains("Projects"), "at {w}x{h}: {out}");
+        }
+
+        let mut state = State::new();
+        let wide = render_lines(180, 48, &mut state, &session, false).join("\n");
+        assert!(wide.contains("~/code/sqlv"), "with room, paths too");
     }
 
     #[test]
@@ -1681,12 +1855,25 @@ mod tests {
             LogEntry::new(1, LogKind::User, "a fairly long user message to wrap"),
             LogEntry::new(2, LogKind::Agent, "## Heading\n- bullet\n\n```\ncode\n```"),
             LogEntry::new(3, LogKind::Tool, "read — x").with_meta("tool_execution_start"),
+            LogEntry::new(4, LogKind::Tool, "Write — big.rs")
+                .with_meta("tool_use")
+                .with_payload(r#"{"file_path":"big.rs","content":"one\ntwo\nthree\nfour"}"#),
         ]);
         for w in [0u16, 1, 2, 3, 4, 8, 16, 30, 60, 84, 100, 116, 150, 240] {
             for h in [0u16, 1, 2, 3, 4, 8, 12, 16, 20, 24, 48] {
                 for busy in [true, false] {
                     let mut state = State::new();
                     state.prompt.insert_at_cursor("a multi\nline\ndraft");
+                    let _ = render_lines(w, h, &mut state, &session, busy);
+
+                    // The expanded body and the selection highlight must survive
+                    // every clipping edge too.
+                    let mut state = State::new();
+                    state.expanded_tools = vec![3];
+                    state.mode = Mode::Normal;
+                    state.focus = Focus::Timeline;
+                    state.timeline_selected = Some(3);
+                    state.timeline_reveal = true;
                     let _ = render_lines(w, h, &mut state, &session, busy);
 
                     let mut state = State::new();

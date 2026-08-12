@@ -53,7 +53,7 @@ fn safe_width(width: u16) -> u16 {
 }
 
 /// CRLF collapses to a single newline; a lone CR becomes one too.
-fn normalize_newlines(text: &str) -> String {
+pub(super) fn normalize_newlines(text: &str) -> String {
     if !text.contains('\r') {
         return text.to_string();
     }
@@ -544,7 +544,7 @@ fn render_edit_payload(json: &str, width: u16) -> Option<Vec<MarkdownLine>> {
 }
 
 /// Split into lines, tolerating payloads whose newlines are still escaped.
-fn split_diff_lines(text: &str) -> Vec<String> {
+pub(super) fn split_diff_lines(text: &str) -> Vec<String> {
     let normalized = if !text.contains('\n') && text.contains("\\n") {
         text.replace("\\n", "\n")
     } else {
@@ -560,7 +560,7 @@ fn split_diff_lines(text: &str) -> Vec<String> {
 /// Cells above which the LCS table is abandoned for a plain replace.
 const LCS_CELL_LIMIT: usize = 2500;
 
-fn diff_lines(old_text: &str, new_text: &str) -> Vec<(MarkdownKind, String)> {
+pub(super) fn diff_lines(old_text: &str, new_text: &str) -> Vec<(MarkdownKind, String)> {
     let old = split_diff_lines(old_text);
     let new = split_diff_lines(new_text);
 

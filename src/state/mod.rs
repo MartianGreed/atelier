@@ -82,6 +82,16 @@ pub struct LogEntry {
     pub meta: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<LogAttachment>,
+    /// A file-mutating tool call's raw input JSON, kept only so the timeline can
+    /// expand the row into a code block or a diff.
+    ///
+    /// `skip`, not `skip_serializing_if`: session files must stay byte-identical
+    /// to what earlier builds wrote, and a reopened session legitimately falls
+    /// back to the collapsed one-line tool row. The store is in-memory
+    /// authoritative and never re-reads a session it has open, so this survives
+    /// for the life of the process — which is exactly as long as it is needed.
+    #[serde(skip)]
+    pub payload: String,
 }
 
 impl LogEntry {
@@ -92,11 +102,17 @@ impl LogEntry {
             content: content.into(),
             meta: String::new(),
             attachments: Vec::new(),
+            payload: String::new(),
         }
     }
 
     pub fn with_meta(mut self, meta: impl Into<String>) -> Self {
         self.meta = meta.into();
+        self
+    }
+
+    pub fn with_payload(mut self, payload: impl Into<String>) -> Self {
+        self.payload = payload.into();
         self
     }
 
@@ -292,6 +308,22 @@ fn looks_like_path(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_payloads_are_never_written_to_disk() {
+        // The byte-compatibility contract: a session file written by this build
+        // must stay readable by, and identical to, what earlier builds wrote.
+        let entry = LogEntry::new(1, LogKind::Tool, "Write — a.rs")
+            .with_meta("tool_use")
+            .with_payload(r#"{"content":"fn main() {}"}"#);
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(!json.contains("payload"), "leaked into {json}");
+        assert!(!json.contains("fn main"));
+
+        let back: LogEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.content, "Write — a.rs", "the row still reloads");
+        assert!(back.payload.is_empty(), "reopened sessions collapse");
+    }
 
     fn session(id: &str, project: &str, started: i64, status: SessionStatus) -> Session {
         Session {

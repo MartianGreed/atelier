@@ -112,6 +112,7 @@ impl Key {
             CtCode::PageDown => Code::PageDown,
             _ => return None,
         };
+        let code = canonical_code(code, mods);
         Some(Key {
             code,
             mods,
@@ -165,6 +166,28 @@ impl Key {
     }
 }
 
+/// Fold a terminal's chosen encoding onto one spelling.
+///
+/// Ctrl+H and Backspace have shared the byte `0x08` since teletypes, and the
+/// two input protocols disagree about how to report it. A legacy terminal sends
+/// the raw byte, which crossterm decodes as `Ctrl+H`. The kitty protocol this
+/// app negotiates (`PushKeyboardEnhancementFlags`) instead names the *key*,
+/// reporting Backspace with Ctrl held — so a `ctrl+h` binding silently stopped
+/// resolving on exactly the terminals whose protocol we asked for.
+///
+/// Canonicalizing here rather than at each call site means the config keymap
+/// sees one spelling, so a user's own `ctrl+h` binding works too. Only the
+/// *modified* form is folded: plain Backspace stays Backspace, so the composer
+/// still deletes. The cost is that Ctrl+Backspace can no longer be bound
+/// separately — it is unbound today, and the collision is the terminal's, not
+/// something we can decode our way out of.
+fn canonical_code(code: Code, mods: Mods) -> Code {
+    if code == Code::Backspace && mods.ctrl {
+        return Code::Char('h');
+    }
+    code
+}
+
 fn default_text_for(code: Code, mods: Mods) -> Option<String> {
     match code {
         // vaxis leaves `text` set when only alt/shift are held; ctrl produces a
@@ -216,5 +239,37 @@ mod tests {
         assert!(Key::new(Code::BackTab, Mods::NONE).is_shift_tab());
         assert!(Key::new(Code::Tab, Mods::shift()).is_shift_tab());
         assert!(!Key::new(Code::Tab, Mods::NONE).is_shift_tab());
+    }
+
+    fn from_ct(code: CtCode, mods: KeyModifiers) -> Key {
+        Key::from_crossterm(KeyEvent::new(code, mods)).unwrap()
+    }
+
+    #[test]
+    fn ctrl_h_resolves_under_both_terminal_encodings() {
+        // Legacy terminals send the raw 0x08 byte, which crossterm decodes as
+        // Ctrl+H...
+        let legacy = from_ct(CtCode::Char('h'), KeyModifiers::CONTROL);
+        assert!(legacy.is_ctrl('h'));
+
+        // ...while the kitty protocol this app negotiates names the key
+        // instead, reporting Backspace with Ctrl held. Both must match a
+        // `ctrl+h` binding, or reaching the agent list from the composer dies
+        // on exactly the terminals whose protocol we asked for.
+        let kitty = from_ct(CtCode::Backspace, KeyModifiers::CONTROL);
+        assert!(kitty.is_ctrl('h'), "got {kitty:?}");
+        assert_eq!(legacy, kitty, "one spelling reaches the keymap");
+    }
+
+    #[test]
+    fn plain_backspace_still_deletes() {
+        // The fold is limited to the ctrl-modified form: unmodified and
+        // alt-modified Backspace are what the composer edits with.
+        let bare = from_ct(CtCode::Backspace, KeyModifiers::NONE);
+        assert!(bare.is(Code::Backspace));
+        assert!(!bare.is_ctrl('h'));
+
+        let alt = from_ct(CtCode::Backspace, KeyModifiers::ALT);
+        assert!(alt.matches(Code::Backspace, Mods::alt()));
     }
 }

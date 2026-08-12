@@ -86,7 +86,7 @@ keymap:
     toggle_inspector: "I"
     focus_prompt: "p"
     focus_timeline: "t"
-    focus_sidebar: "s"
+    focus_sidebar: ["h", "s", "ctrl+h"]
     scroll_down: "ctrl+d"
     scroll_up: "ctrl+u"
     open_item: "enter"

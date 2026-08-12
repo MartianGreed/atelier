@@ -128,6 +128,19 @@ pub fn append_agent_line(
     }
 }
 
+/// Append a parsed stream event, carrying any tool payload it captured.
+///
+/// A sibling of [`append_agent_line`] rather than a wider signature on it: the
+/// other callers build lines by hand and have no event to hand over.
+pub fn append_agent_event(sp: &dyn StateProvider, session_id: &str, event: &parse::StreamEvent) {
+    let entry = LogEntry::new(now_ms(), event.kind, &event.text)
+        .with_meta(&event.meta)
+        .with_payload(&event.payload);
+    if let Err(e) = sp.append_log(session_id, entry) {
+        tracing::warn!("agent: appendLog failed: {e}");
+    }
+}
+
 /// End a turn in failure: the error explanation, then the terminal entry.
 ///
 /// Every dispatched turn must finish with a `Complete` entry whose meta records

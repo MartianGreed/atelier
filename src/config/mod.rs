@@ -508,10 +508,17 @@ fn push_binding(out: &mut Vec<Binding>, action: Action, text: &str) -> Result<()
     Ok(())
 }
 
+/// Reject a key bound to two *different* actions.
+///
+/// A config error is fatal, so this deliberately tolerates the same key naming
+/// the same action twice: that is redundant, not ambiguous, and there is
+/// nothing for the app to disambiguate. It happens in practice — `toggle_sidebar`
+/// is a legacy alias for `focus_sidebar`, so a hand-merged config can carry
+/// both spellings on `ctrl+h`, and refusing to start over that would be absurd.
 fn check_dupes(bindings: &[Binding]) -> Result<(), ConfigError> {
     for (i, a) in bindings.iter().enumerate() {
         for b in &bindings[i + 1..] {
-            if a.code == b.code && a.mods == b.mods {
+            if a.code == b.code && a.mods == b.mods && a.action != b.action {
                 tracing::warn!(
                     "config: duplicate binding '{}' for actions {} and {}",
                     a.display,
@@ -690,13 +697,70 @@ keymap:
     #[test]
     fn shipped_default_config_parses_with_expected_counts() {
         // Pins the `atelier config check` output against a pristine HOME:
-        // "6 global, 8 dashboard, 6 new_session, 21 session bindings".
+        // "6 global, 8 dashboard, 6 new_session, 23 session bindings".
         // (A customized ~/.atelier/config.yaml naturally reports other counts.)
         let cfg = parse(DEFAULT_YAML).unwrap();
         assert_eq!(cfg.global.len(), 6);
         assert_eq!(cfg.dashboard.len(), 8);
         assert_eq!(cfg.new_session.len(), 6);
-        assert_eq!(cfg.session.len(), 21);
+        assert_eq!(cfg.session.len(), 23);
+    }
+
+    #[test]
+    fn all_three_agent_selection_keys_resolve_from_the_shipped_default() {
+        let cfg = parse(DEFAULT_YAML).unwrap();
+        for k in [
+            key('h'),
+            key('s'),
+            Key::new(Code::Char('h'), Mods::ctrl()),
+        ] {
+            assert_eq!(
+                cfg.lookup(Scope::Session, &k),
+                Some(Action::FocusSidebar),
+                "for {k:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pre_change_config_on_disk_still_reaches_agent_selection() {
+        // The literal session block atelier wrote to `~/.atelier/config.yaml`
+        // before the sidebar became permanent. `config.yaml` is created once on
+        // first run and never migrated, so this is what every existing user
+        // actually has — and it knows nothing about `h`.
+        let old = "keymap:\n  session:\n    enter_insert: \"i\"\n    \
+                   toggle_inspector: \"I\"\n    toggle_sidebar: \"ctrl+h\"\n    \
+                   focus_prompt: \"p\"\n    focus_sidebar: \"s\"\n";
+        let cfg = parse(old).unwrap();
+
+        // `h` is absent from their file, so it can only come from the built-in
+        // fallbacks — the sole upgrade path.
+        assert_eq!(
+            cfg.lookup(Scope::Session, &key('h')),
+            Some(Action::FocusSidebar),
+            "the new key must reach users who never see the new default.yaml"
+        );
+        // Their own two lines keep working, the old tag via its legacy alias.
+        assert_eq!(cfg.lookup(Scope::Session, &key('s')), Some(Action::FocusSidebar));
+        assert_eq!(
+            cfg.lookup(Scope::Session, &Key::new(Code::Char('h'), Mods::ctrl())),
+            Some(Action::FocusSidebar)
+        );
+    }
+
+    #[test]
+    fn one_key_may_name_the_same_action_twice_but_not_two() {
+        // `toggle_sidebar` is a legacy alias for `focus_sidebar`, so a
+        // hand-merged config can carry both spellings on ctrl+h. Refusing to
+        // start over that would be absurd — a config error is fatal.
+        let same = "keymap:\n  session:\n    focus_sidebar: \"ctrl+h\"\n    toggle_sidebar: \"ctrl+h\"\n";
+        assert!(parse(same).is_ok(), "redundant is not ambiguous");
+
+        let conflicting = "keymap:\n  session:\n    focus_sidebar: \"ctrl+h\"\n    focus_prompt: \"ctrl+h\"\n";
+        assert!(matches!(
+            parse(conflicting),
+            Err(ConfigError::DuplicateBinding(_, _))
+        ));
     }
 
     #[test]
@@ -734,12 +798,20 @@ keymap:
             cfg.lookup(Scope::Session, &key('i')),
             Some(Action::ToggleInspector)
         );
-        // Configs written before `toggle_sidebar` existed still get ctrl+h from
-        // the built-in fallbacks — the upgrade path for existing users.
-        assert_eq!(
-            cfg.lookup(Scope::Session, &Key::new(Code::Char('h'), Mods::ctrl())),
-            Some(Action::ToggleSidebar)
-        );
+        // This trimmed config is the shape of an existing user's file: a real
+        // session scope that knows nothing about `h`. The built-in fallbacks
+        // are consulted last and are the only upgrade path, since
+        // `config.yaml` is written once on first run and never migrated.
+        for key in [
+            key('h'),
+            Key::new(Code::Char('h'), Mods::ctrl()),
+        ] {
+            assert_eq!(
+                cfg.lookup(Scope::Session, &key),
+                Some(Action::FocusSidebar),
+                "for {key:?}"
+            );
+        }
     }
 
     #[test]

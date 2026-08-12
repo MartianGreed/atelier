@@ -13,6 +13,7 @@ pub mod render;
 pub mod sidebar;
 pub mod submission;
 pub mod timeline;
+pub mod tool_body;
 
 use crate::ui::textbuf::TextBuf;
 
@@ -306,7 +307,6 @@ pub struct State {
     pub pending_delete_session_id: Option<String>,
     pub pending_clear_session_id: Option<String>,
     pub inspector_open: bool,
-    pub sidebar_open: bool,
     pub prompt: TextBuf,
     pub prompt_history_active: bool,
     /// 0 is the most recent user prompt; larger is older.
@@ -317,6 +317,17 @@ pub struct State {
     pub model_options: Vec<ModelOption>,
     /// Timeline geometry from the last frame, for mouse hit-testing.
     pub timeline_hits: Option<timeline::TimelineHit>,
+    /// Index into the current frame's timeline entries, when one is selected.
+    pub timeline_selected: Option<usize>,
+    /// One-shot request to scroll the selection into view, honoured by the next
+    /// frame — the only place row geometry exists.
+    pub timeline_reveal: bool,
+    /// Log indices of the tool rows whose body is expanded.
+    ///
+    /// Keyed by log index rather than timeline index or timestamp: timeline
+    /// indices shift as the tail merges, and timestamps are wall-clock
+    /// milliseconds that two tool calls in the same millisecond would share.
+    pub expanded_tools: Vec<usize>,
 }
 
 impl Default for State {
@@ -339,7 +350,6 @@ impl State {
             pending_delete_session_id: None,
             pending_clear_session_id: None,
             inspector_open: true,
-            sidebar_open: true,
             prompt: TextBuf::new(),
             prompt_history_active: false,
             prompt_history_index: 0,
@@ -347,11 +357,14 @@ impl State {
             overlay: None,
             model_options: Vec::new(),
             timeline_hits: None,
+            timeline_selected: None,
+            timeline_reveal: false,
+            expanded_tools: Vec::new(),
         }
     }
 
-    /// Full reset. Deliberately preserves `inspector_open` and `sidebar_open` —
-    /// they are user preferences, not per-session state.
+    /// Full reset. Deliberately preserves `inspector_open` — it is a user
+    /// preference, not per-session state.
     pub fn reset(&mut self) {
         self.reset_common();
         self.sidebar_selected = 0;
@@ -379,6 +392,40 @@ impl State {
         self.pending_clear_session_id = None;
         self.attachments.clear();
         self.overlay = None;
+        // Required, not merely tidy: `State` is a single global instance, so a
+        // log index left over from another session would mark an unrelated row.
+        self.timeline_selected = None;
+        self.timeline_reveal = false;
+        self.expanded_tools.clear();
+    }
+
+    pub fn is_tool_expanded(&self, log_index: usize) -> bool {
+        self.expanded_tools.contains(&log_index)
+    }
+
+    pub fn toggle_expanded_tool(&mut self, log_index: usize) {
+        match self.expanded_tools.iter().position(|i| *i == log_index) {
+            Some(i) => {
+                self.expanded_tools.remove(i);
+            }
+            None => self.expanded_tools.push(log_index),
+        }
+    }
+
+    /// Move the timeline selection, establishing it at the last entry when
+    /// nothing is selected yet.
+    pub fn move_timeline_selection(&mut self, delta: i32, len: usize) {
+        if len == 0 {
+            self.timeline_selected = None;
+            return;
+        }
+        let last = len - 1;
+        let current = self.timeline_selected.unwrap_or(last).min(last);
+        self.timeline_selected = Some(if delta > 0 {
+            (current + 1).min(last)
+        } else {
+            current.saturating_sub(1)
+        });
     }
 
     pub fn clear_pending_delete(&mut self) {
@@ -502,7 +549,6 @@ pub fn compute_session_layout(
     width: u16,
     height: u16,
     inspector_open: bool,
-    sidebar_open: bool,
     wants_prompt_context: bool,
     prompt_line_count: u16,
 ) -> SessionLayout {
@@ -539,12 +585,10 @@ pub fn compute_session_layout(
         (base_prompt_h + extra_input_rows).min(prompt_cap)
     };
 
-    // An explicit toggle overrides the width breakpoints: opening always yields
-    // a usable sidebar, so `toggle_sidebar` is never a silent no-op on a narrow
-    // terminal.
-    let sidebar_w: u16 = if !sidebar_open {
-        0
-    } else if width >= 150 {
+    // The sidebar is permanent, so the narrow case has to stay livable: below
+    // the last breakpoint it takes half the width rather than a fixed 30, which
+    // would leave nothing for the transcript on an 80-column terminal.
+    let sidebar_w: u16 = if width >= 150 {
         40
     } else if width >= 116 {
         34
@@ -640,7 +684,7 @@ mod tests {
 
     #[test]
     fn wide_layout_gives_sidebar_and_inspector_their_full_width() {
-        let l = compute_session_layout(180, 48, true, true, false, 1);
+        let l = compute_session_layout(180, 48, true, false, 1);
         assert_eq!(l.sidebar_w, 40);
         assert_eq!(l.inspector_w, 42);
         assert_eq!(l.main_x, l.sidebar_w);
@@ -653,60 +697,51 @@ mod tests {
 
     #[test]
     fn narrow_terminals_collapse_the_inspector() {
-        let l = compute_session_layout(100, 40, true, true, false, 1);
+        let l = compute_session_layout(100, 40, true, false, 1);
         assert_eq!(l.inspector_w, 0);
         assert_eq!(l.main_x, l.sidebar_w);
         assert_eq!(l.sidebar_w, 30);
     }
 
     #[test]
-    fn an_open_sidebar_stays_usable_on_a_very_narrow_terminal() {
-        // Below the 84-column breakpoint the sidebar used to vanish. An explicit
-        // `toggle_sidebar` now keeps it at a workable width so the binding is
-        // never a silent no-op.
-        let l = compute_session_layout(70, 40, true, true, false, 1);
+    fn the_sidebar_stays_usable_on_a_very_narrow_terminal() {
+        // The sidebar is permanent, so it must never swallow a narrow terminal:
+        // below the last breakpoint it takes half the width rather than a fixed
+        // 30, leaving the transcript something to live in.
+        let l = compute_session_layout(70, 40, true, false, 1);
         assert_eq!(l.sidebar_w, 30);
         assert_eq!(l.inspector_w, 0);
         assert_eq!(l.main_w, 40);
 
         // Narrower still: never more than half the terminal.
-        let tiny = compute_session_layout(20, 40, true, true, false, 1);
+        let tiny = compute_session_layout(20, 40, true, false, 1);
         assert_eq!(tiny.sidebar_w, 10);
         assert!(tiny.main_w > 0);
     }
 
     #[test]
-    fn closing_the_sidebar_gives_its_width_to_the_main_pane() {
-        let open = compute_session_layout(180, 48, true, true, false, 1);
-        let closed = compute_session_layout(180, 48, true, false, false, 1);
-        assert_eq!(closed.sidebar_w, 0);
-        assert_eq!(closed.main_x, 0);
-        assert_eq!(closed.main_w, open.main_w + open.sidebar_w);
-    }
-
-    #[test]
     fn closing_the_inspector_gives_its_width_to_the_main_pane() {
-        let open = compute_session_layout(180, 48, true, true, false, 1);
-        let closed = compute_session_layout(180, 48, false, true, false, 1);
+        let open = compute_session_layout(180, 48, true, false, 1);
+        let closed = compute_session_layout(180, 48, false, false, 1);
         assert_eq!(closed.inspector_w, 0);
         assert_eq!(closed.main_w, open.main_w + open.inspector_w);
     }
 
     #[test]
     fn the_context_row_adds_exactly_one_prompt_row() {
-        let without = compute_session_layout(180, 48, true, true, false, 1);
-        let with = compute_session_layout(180, 48, true, true, true, 1);
+        let without = compute_session_layout(180, 48, true, false, 1);
+        let with = compute_session_layout(180, 48, true, true, 1);
         assert_eq!(with.prompt_h, without.prompt_h + 1);
     }
 
     #[test]
     fn multiline_prompts_grow_the_composer_up_to_the_cap() {
-        let one = compute_session_layout(180, 48, true, true, false, 1);
-        let three = compute_session_layout(180, 48, true, true, false, 3);
+        let one = compute_session_layout(180, 48, true, false, 1);
+        let three = compute_session_layout(180, 48, true, false, 3);
         assert_eq!(three.prompt_h, one.prompt_h + 2);
 
         // Capped at half the workspace.
-        let many = compute_session_layout(180, 48, true, true, false, 40);
+        let many = compute_session_layout(180, 48, true, false, 40);
         assert!(many.prompt_h <= many.workspace_h / 2);
     }
 
@@ -738,13 +773,10 @@ mod tests {
     fn layout_maths_survive_pathological_sizes() {
         for w in [0u16, 1, 2, 3, 8, 20, 70, 84, 100, 116, 150, 240] {
             for h in [0u16, 1, 2, 3, 8, 12, 16, 20, 24, 48] {
-                for (inspector, sidebar) in
-                    [(true, true), (true, false), (false, true), (false, false)]
-                {
+                for inspector in [true, false] {
                     for context in [true, false] {
                         for lines in [0u16, 1, 3, 40] {
-                            let l =
-                                compute_session_layout(w, h, inspector, sidebar, context, lines);
+                            let l = compute_session_layout(w, h, inspector, context, lines);
                             // Panes must tile the width exactly and stay inside
                             // the terminal.
                             assert_eq!(l.sidebar_w + l.main_w + l.inspector_w, w);
@@ -759,14 +791,12 @@ mod tests {
     }
 
     #[test]
-    fn reset_preserves_the_pane_visibility_preferences() {
+    fn reset_preserves_the_inspector_visibility_preference() {
         let mut s = State::new();
         s.inspector_open = false;
-        s.sidebar_open = false;
         s.scroll = 12;
         s.reset();
         assert!(!s.inspector_open, "inspector visibility is a user preference");
-        assert!(!s.sidebar_open, "sidebar visibility is a user preference");
         assert_eq!(s.scroll, 0);
         assert_eq!(s.mode, Mode::Insert);
         assert_eq!(s.focus, Focus::Prompt);
@@ -787,6 +817,54 @@ mod tests {
         s.reset();
         assert_eq!(s.sidebar_selected, 0);
         assert!(!s.is_project_collapsed("dojo"));
+    }
+
+    #[test]
+    fn switching_sessions_drops_every_timeline_expansion() {
+        // Not tidiness but correctness: `State` is one global instance, so a log
+        // index held over from another session would mark an unrelated row.
+        let mut s = State::new();
+        s.toggle_expanded_tool(4);
+        s.timeline_selected = Some(2);
+        s.timeline_reveal = true;
+        assert!(s.is_tool_expanded(4));
+
+        s.reset_for_session_switch();
+        assert!(s.expanded_tools.is_empty());
+        assert_eq!(s.timeline_selected, None);
+        assert!(!s.timeline_reveal);
+    }
+
+    #[test]
+    fn expanding_a_row_twice_closes_it_again() {
+        let mut s = State::new();
+        s.toggle_expanded_tool(7);
+        s.toggle_expanded_tool(9);
+        assert!(s.is_tool_expanded(7) && s.is_tool_expanded(9));
+        s.toggle_expanded_tool(7);
+        assert!(!s.is_tool_expanded(7), "closed");
+        assert!(s.is_tool_expanded(9), "its neighbour is untouched");
+    }
+
+    #[test]
+    fn the_timeline_selection_saturates_at_both_ends() {
+        let mut s = State::new();
+        s.move_timeline_selection(1, 3);
+        assert_eq!(s.timeline_selected, Some(2), "starts from the last entry");
+        s.move_timeline_selection(-1, 3);
+        s.move_timeline_selection(-1, 3);
+        s.move_timeline_selection(-1, 3);
+        assert_eq!(s.timeline_selected, Some(0));
+        s.move_timeline_selection(1, 3);
+        s.move_timeline_selection(1, 3);
+        s.move_timeline_selection(1, 3);
+        assert_eq!(s.timeline_selected, Some(2));
+
+        // A selection held past a shrinking timeline is pulled back in range.
+        s.move_timeline_selection(1, 1);
+        assert_eq!(s.timeline_selected, Some(0));
+        s.move_timeline_selection(1, 0);
+        assert_eq!(s.timeline_selected, None);
     }
 
     #[test]

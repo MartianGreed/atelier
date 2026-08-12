@@ -8,6 +8,7 @@ use crate::state::{LogEntry, LogKind, INLINE_STREAM_META};
 use crate::ui::session::markdown::{
     render_literal_lines, render_markdown_lines, render_tool_lines, MarkdownLine,
 };
+use crate::ui::session::tool_body::{render_tool_body, tool_change_badge};
 use crate::ui::text::normalize_single_line;
 
 /// Gutter geometry shared by the timeline's rows.
@@ -25,22 +26,50 @@ const _: () = assert!(RAIL_COL + 2 < CONTENT_X);
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct TimelineEntry {
+    /// Index of the first [`LogEntry`] folded into this row.
+    ///
+    /// The row's stable identity, and the key expansion is remembered by.
+    /// Timeline indices shift as the tail merges and argument echoes are
+    /// retroactively dropped; log indices never do, because appending to the
+    /// log cannot renumber what came before it.
+    pub log_index: usize,
     pub timestamp_ms: i64,
     pub kind: LogKind,
     pub content: String,
     pub meta: String,
+    /// A file-mutating tool call's raw input JSON; empty for every other row.
+    pub payload: String,
     pub attachments: Vec<crate::state::LogAttachment>,
+    /// Is this row's body currently shown? Only ever true for an expandable
+    /// tool row, so a stale expansion can never claim height nothing paints.
+    pub expanded: bool,
+    /// Body lines, built once per frame at the width the timeline will draw
+    /// them. Empty unless `expanded`.
+    pub body: Vec<MarkdownLine>,
+    /// `24 lines` / `+3 -1`. Empty means the row has nothing to expand, which
+    /// is the single predicate [`TimelineEntry::expandable`] reads.
+    pub change_badge: String,
 }
 
-impl From<&LogEntry> for TimelineEntry {
-    fn from(e: &LogEntry) -> Self {
+impl TimelineEntry {
+    fn from_log(e: &LogEntry, log_index: usize) -> Self {
         Self {
+            log_index,
             timestamp_ms: e.timestamp_ms,
             kind: e.kind,
             content: e.content.clone(),
             meta: e.meta.clone(),
+            payload: String::new(),
             attachments: e.attachments.clone(),
+            expanded: false,
+            body: Vec::new(),
+            change_badge: String::new(),
         }
+    }
+
+    /// Does this row have a body worth opening?
+    pub fn expandable(&self) -> bool {
+        !self.change_badge.is_empty()
     }
 }
 
@@ -140,7 +169,17 @@ fn tool_name_from_meta(meta: &str) -> Option<&str> {
 }
 
 /// Build the renderable timeline from a session log.
-pub fn timeline_entries(log: &[LogEntry]) -> Vec<TimelineEntry> {
+///
+/// `expanded` holds the log indices of tool rows whose body is open, and
+/// `width` is the column count those bodies will be drawn at — the body is
+/// built here, once per frame, rather than in `height_of`, which runs for every
+/// entry on every frame and would otherwise rebuild a whole file's worth of
+/// lines several times per frame.
+///
+/// Callers that only want the row *structure* — how many rows there are, or
+/// which log entry a row belongs to — may pass `&[]` and `0`: neither the entry
+/// count nor `log_index` depends on expansion or width.
+pub fn timeline_entries(log: &[LogEntry], expanded: &[usize], width: u16) -> Vec<TimelineEntry> {
     let visible: Vec<usize> = (0..log.len())
         .filter(|&i| !is_hidden_timeline_entry(&log[i]))
         .collect();
@@ -149,7 +188,8 @@ pub fn timeline_entries(log: &[LogEntry]) -> Vec<TimelineEntry> {
     let mut vi = 0usize;
 
     while vi < visible.len() {
-        let entry = &log[visible[vi]];
+        let log_index = visible[vi];
+        let entry = &log[log_index];
 
         // Drop an argument echo when a tool entry follows it.
         if is_tool_argument_echo(entry) {
@@ -181,7 +221,7 @@ pub fn timeline_entries(log: &[LogEntry]) -> Vec<TimelineEntry> {
                 run.push(e);
                 vi += 1;
             }
-            out.push(compact_tool_run(&run));
+            out.push(compact_tool_run(&run, log_index, expanded, width));
             continue;
         }
 
@@ -203,7 +243,7 @@ pub fn timeline_entries(log: &[LogEntry]) -> Vec<TimelineEntry> {
             }
         }
 
-        out.push(TimelineEntry::from(entry));
+        out.push(TimelineEntry::from_log(entry, log_index));
         vi += 1;
     }
 
@@ -211,7 +251,12 @@ pub fn timeline_entries(log: &[LogEntry]) -> Vec<TimelineEntry> {
 }
 
 /// Fold a run of tool lifecycle events into one row.
-fn compact_tool_run(run: &[&LogEntry]) -> TimelineEntry {
+fn compact_tool_run(
+    run: &[&LogEntry],
+    log_index: usize,
+    expanded: &[usize],
+    width: u16,
+) -> TimelineEntry {
     let mut name: Option<String> = None;
     let mut args: Option<String> = None;
     let mut outputs: Vec<String> = Vec::new();
@@ -248,13 +293,36 @@ fn compact_tool_run(run: &[&LogEntry]) -> TimelineEntry {
         content.push_str(&o);
     }
 
+    // The payload rides on whichever lifecycle event carried the tool's input:
+    // claude puts it on the `tool_use`, pi on `tool_execution_start`, and the
+    // closing event has none.
+    let payload = run
+        .iter()
+        .map(|e| e.payload.as_str())
+        .find(|p| !p.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    let change_badge = tool_change_badge(&payload);
+    // An unexpandable row can never be expanded, however stale the set is.
+    let expanded = !change_badge.is_empty() && expanded.contains(&log_index);
+    let body = if expanded {
+        render_tool_body(&payload, width)
+    } else {
+        Vec::new()
+    };
+
     let first = run.first();
     TimelineEntry {
+        log_index,
         timestamp_ms: first.map(|e| e.timestamp_ms).unwrap_or(0),
         kind: LogKind::Tool,
         content,
         meta: name.unwrap_or_default(),
+        payload,
         attachments: first.map(|e| e.attachments.clone()).unwrap_or_default(),
+        expanded,
+        body,
+        change_badge,
     }
 }
 
@@ -303,6 +371,8 @@ pub fn format_time_of_day(ms: i64) -> String {
 pub fn entry_display_lines(entry: &TimelineEntry, width: u16) -> Vec<MarkdownLine> {
     match entry.kind {
         LogKind::User => render_literal_lines(&entry.content, width),
+        // Already built at the drawing width by `timeline_entries`.
+        LogKind::Tool if entry.expanded => entry.body.clone(),
         LogKind::Tool => render_tool_lines(&entry.content, width),
         _ => render_markdown_lines(&entry.content, width),
     }
@@ -328,13 +398,32 @@ pub fn measure_attachment_rows(attachments: &[crate::state::LogAttachment], widt
     rows
 }
 
+/// Does this kind render inside a card, or bare against the timeline?
+///
+/// The single source of truth for both the measuring side ([`height_of`]) and
+/// the painting side (`visual_for`). They previously each decided it, and
+/// disagreed about tools — invisible only because tool rows returned early
+/// before either branch ran. A divergence here is silent geometry corruption:
+/// measured height stops matching drawn height and every row below drifts.
+pub fn entry_is_boxed(kind: LogKind) -> bool {
+    match kind {
+        LogKind::User | LogKind::Agent | LogKind::Complete => true,
+        LogKind::Tool | LogKind::Reasoning => false,
+    }
+}
+
 /// Total rows an entry's block occupies, including its label row.
 pub fn height_of(entry: &TimelineEntry, width: u16) -> u16 {
-    // Tool calls are timeline metadata, not transcript content.
+    // Tool calls are timeline metadata, not transcript content — until one is
+    // expanded, when the label row is followed by the body, unboxed. O(1): the
+    // body was built once, in `timeline_entries`.
     if entry.kind == LogKind::Tool {
-        return 1;
+        if !entry.expanded {
+            return 1;
+        }
+        return 1u16.saturating_add(entry.body.len() as u16);
     }
-    let boxed = entry.kind != LogKind::Reasoning;
+    let boxed = entry_is_boxed(entry.kind);
     let body_w = if boxed { width.saturating_sub(6) } else { width };
     let wrapped = entry_display_lines(entry, body_w).len() as u16;
 
@@ -443,6 +532,57 @@ pub fn entry_at_row(entries: &[TimelineEntry], width: u16, content_row: u16) -> 
     None
 }
 
+/// The content row an entry's block starts at, and how tall it is. Mirrors the
+/// render loop's accumulation exactly, like [`entry_at_row`].
+pub fn entry_span(entries: &[TimelineEntry], width: u16, index: usize) -> Option<(u16, u16)> {
+    let mut row: u16 = 0;
+    for (i, entry) in entries.iter().enumerate() {
+        let block_h = height_of(entry, width);
+        if i == index {
+            return Some((row, block_h));
+        }
+        row = row.saturating_add(block_h);
+        if i + 1 < entries.len() {
+            row = row.saturating_add(1);
+        }
+    }
+    None
+}
+
+/// The bottom-anchored scroll offset that brings content rows `[start,
+/// start + h)` into view, moving as little as possible.
+///
+/// Inverts [`timeline_viewport`]: that reads `top = max_scroll - scroll`, so
+/// choosing a desired `top` and solving back for `scroll` keeps the two in
+/// agreement. Inverting rather than tracking `top` directly is what preserves
+/// auto-follow — revealing the last entry lands on `scroll == 0`, which is the
+/// pinned-to-latest state streamed output keeps writing into.
+pub fn scroll_to_reveal(
+    total_h: u16,
+    viewport_h: u16,
+    scroll_from_bottom: u16,
+    start: u16,
+    h: u16,
+) -> u16 {
+    if total_h == 0 || viewport_h == 0 {
+        return scroll_from_bottom;
+    }
+    let max_scroll = total_h.saturating_sub(viewport_h);
+    let current = scroll_from_bottom.min(max_scroll);
+    let top = max_scroll - current;
+
+    let desired_top = if h >= viewport_h || start < top {
+        // Taller than the viewport, or scrolled off the top: pin its head.
+        start
+    } else if start.saturating_add(h) > top.saturating_add(viewport_h) {
+        // Off the bottom: pull up just enough to land its last row.
+        (start + h) - viewport_h
+    } else {
+        return current;
+    };
+    max_scroll.saturating_sub(desired_top.min(max_scroll))
+}
+
 /// The text a click on this entry places on the clipboard.
 pub fn entry_copy_text(entry: &TimelineEntry) -> String {
     if entry.kind != LogKind::Tool {
@@ -460,8 +600,31 @@ mod tests {
     use super::*;
     use crate::state::LogAttachment;
 
+    /// Test-only so production code never gets a meaningless default kind.
+    impl Default for TimelineEntry {
+        fn default() -> Self {
+            Self {
+                log_index: 0,
+                timestamp_ms: 0,
+                kind: LogKind::Agent,
+                content: String::new(),
+                meta: String::new(),
+                payload: String::new(),
+                attachments: Vec::new(),
+                expanded: false,
+                body: Vec::new(),
+                change_badge: String::new(),
+            }
+        }
+    }
+
     fn entry(kind: LogKind, content: &str, meta: &str) -> LogEntry {
         LogEntry::new(0, kind, content).with_meta(meta)
+    }
+
+    /// The common case: structure only, no expansion, no geometry.
+    fn entries(log: &[LogEntry]) -> Vec<TimelineEntry> {
+        timeline_entries(log, &[], 80)
     }
 
     #[test]
@@ -558,7 +721,7 @@ mod tests {
             entry(LogKind::Complete, "Turn complete.", "task complete"),
             entry(LogKind::Agent, "Turn complete.", ""),
         ];
-        let t = timeline_entries(&log);
+        let t = entries(&log);
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].kind, LogKind::User);
     }
@@ -569,7 +732,7 @@ mod tests {
             LogEntry::new(10, LogKind::Agent, "first"),
             LogEntry::new(20, LogKind::Agent, "second"),
         ];
-        let t = timeline_entries(&log);
+        let t = entries(&log);
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].content, "first\nsecond");
         assert_eq!(t[0].timestamp_ms, 10, "the group keeps the first timestamp");
@@ -582,7 +745,7 @@ mod tests {
             entry(LogKind::Agent, "lo", INLINE_STREAM_META),
             entry(LogKind::Agent, " there", INLINE_STREAM_META),
         ];
-        let t = timeline_entries(&log);
+        let t = entries(&log);
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].content, "hello there");
     }
@@ -594,7 +757,7 @@ mod tests {
             LogEntry::new(2, LogKind::User, "ask"),
             LogEntry::new(3, LogKind::Agent, "b"),
         ];
-        let t = timeline_entries(&log);
+        let t = entries(&log);
         assert_eq!(t.len(), 3);
         assert_eq!(t[0].content, "a");
         assert_eq!(t[2].content, "b");
@@ -607,7 +770,7 @@ mod tests {
             entry(LogKind::Complete, "Turn complete.", "task complete"),
             LogEntry::new(3, LogKind::Agent, "b"),
         ];
-        let t = timeline_entries(&log);
+        let t = entries(&log);
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].content, "a\nb");
     }
@@ -620,7 +783,7 @@ mod tests {
             entry(LogKind::Tool, "bash — pwd", "tool_execution_update"),
             entry(LogKind::Tool, "bash — /home/me", "tool_execution_end"),
         ];
-        let t = timeline_entries(&log);
+        let t = entries(&log);
         assert_eq!(t.len(), 1, "the JSON echo and all three events collapse");
         assert_eq!(t[0].kind, LogKind::Tool);
         assert_eq!(t[0].meta, "bash");
@@ -634,7 +797,7 @@ mod tests {
             entry(LogKind::Tool, "read — ok", "tool_execution_end"),
             entry(LogKind::Tool, "bash — pwd", "tool_execution_start"),
         ];
-        let t = timeline_entries(&log);
+        let t = entries(&log);
         assert_eq!(t.len(), 2);
         assert_eq!(t[0].meta, "read");
         assert_eq!(t[1].meta, "bash");
@@ -647,7 +810,7 @@ mod tests {
             "{\"command\":\"pwd\"}",
             INLINE_STREAM_META,
         )];
-        let t = timeline_entries(&log);
+        let t = entries(&log);
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].kind, LogKind::Agent);
     }
@@ -659,12 +822,122 @@ mod tests {
             "read — line one\n line two\n\nline three",
             "tool_execution_start",
         )];
-        let t = timeline_entries(&log);
+        let t = entries(&log);
         assert_eq!(height_of(&t[0], 80), 1);
         assert_eq!(
             tool_inline_summary(&t[0]),
             "read - line one line two line three"
         );
+    }
+
+    /// A `Write` of three lines, the shape the timeline can expand.
+    fn tool_write() -> LogEntry {
+        entry(LogKind::Tool, "Write — a.rs", "tool_use")
+            .with_payload(r#"{"file_path":"a.rs","content":"one\ntwo\nthree"}"#)
+    }
+
+    #[test]
+    fn a_payloadless_tool_row_is_still_one_line() {
+        // The guarantee for sessions reopened from disk, whose payloads are
+        // gone: they must render exactly as they always did.
+        let log = vec![entry(LogKind::Tool, "Bash — pwd", "tool_use")];
+        let t = entries(&log);
+        assert!(!t[0].expandable());
+        assert!(t[0].change_badge.is_empty());
+        assert_eq!(height_of(&t[0], 80), 1);
+    }
+
+    #[test]
+    fn an_expanded_tool_row_is_as_tall_as_its_body() {
+        let log = vec![tool_write()];
+
+        let collapsed = &entries(&log)[0];
+        assert!(collapsed.expandable());
+        assert_eq!(collapsed.change_badge, "3 lines");
+        assert_eq!(height_of(collapsed, 80), 1, "collapsed by default");
+
+        let expanded = &timeline_entries(&log, &[0], 80)[0];
+        assert!(expanded.expanded);
+        assert_eq!(height_of(expanded, 80), 1 + 3, "label row plus the body");
+    }
+
+    #[test]
+    fn a_stale_expansion_cannot_claim_height_nothing_paints() {
+        // The log index is expanded, but the row has no body to show.
+        let log = vec![entry(LogKind::Tool, "Bash — pwd", "tool_use")];
+        let t = timeline_entries(&log, &[0], 80);
+        assert!(!t[0].expanded);
+        assert_eq!(height_of(&t[0], 80), 1);
+    }
+
+    #[test]
+    fn tool_row_height_is_independent_of_width() {
+        // Bodies clip rather than wrap, so a resize cannot desync the measuring
+        // side from the drawing side mid-scroll.
+        let log = vec![tool_write()];
+        let narrow = timeline_entries(&log, &[0], 20);
+        let wide = timeline_entries(&log, &[0], 200);
+        assert_eq!(height_of(&narrow[0], 20), height_of(&wide[0], 200));
+    }
+
+    #[test]
+    fn a_tool_run_carries_the_first_payload_forward() {
+        // pi reports the input on the opening event; the closing one has none.
+        let log = vec![
+            tool_write().with_meta("tool_execution_start"),
+            entry(LogKind::Tool, "Write — ok", "tool_execution_end"),
+        ];
+        let t = entries(&log);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].change_badge, "3 lines");
+        assert_eq!(t[0].log_index, 0);
+    }
+
+    #[test]
+    fn entry_span_agrees_with_entry_at_row_including_expanded_rows() {
+        // The four places that accumulate rows must land on the same answer, or
+        // clicks hit the wrong entry and the scroll drifts.
+        let log = vec![
+            entry(LogKind::User, "go", ""),
+            tool_write(),
+            entry(LogKind::Agent, "done", ""),
+        ];
+        let t = timeline_entries(&log, &[1], 80);
+        assert!(t[1].expanded, "the tool row is at log index 1");
+
+        // Sweep every content row: each must resolve to the entry whose span
+        // contains it, and the gap rows between blocks to nothing.
+        let total = timeline_content_height(&t, 80);
+        let spans: Vec<(u16, u16)> = (0..t.len())
+            .map(|i| entry_span(&t, 80, i).unwrap())
+            .collect();
+        for row in 0..total {
+            let owner = spans
+                .iter()
+                .position(|(start, h)| row >= *start && row < start + h);
+            assert_eq!(entry_at_row(&t, 80, row), owner, "row {row}");
+        }
+        assert_eq!(entry_span(&t, 80, t.len()), None);
+    }
+
+    #[test]
+    fn revealing_moves_only_when_the_row_is_out_of_view() {
+        // 100 rows of content in a 10-row viewport: max_scroll is 90.
+        assert_eq!(scroll_to_reveal(100, 10, 0, 92, 3), 0, "already visible");
+        assert_eq!(scroll_to_reveal(100, 10, 0, 50, 3), 40, "off the top");
+        assert_eq!(scroll_to_reveal(100, 10, 60, 40, 5), 55, "off the bottom");
+        assert_eq!(
+            scroll_to_reveal(100, 10, 0, 20, 40),
+            70,
+            "taller than the viewport pins its head"
+        );
+        assert_eq!(
+            scroll_to_reveal(100, 10, 50, 95, 5),
+            0,
+            "revealing the last entry restores auto-follow"
+        );
+        assert_eq!(scroll_to_reveal(0, 10, 5, 0, 1), 5, "nothing to scroll");
+        assert_eq!(scroll_to_reveal(100, 0, 5, 0, 1), 5);
     }
 
     #[test]
@@ -675,6 +948,7 @@ mod tests {
             content: "short".into(),
             meta: String::new(),
             attachments: vec![],
+            ..Default::default()
         };
         assert!(height_of(&t, 80) >= 4);
 
@@ -693,6 +967,7 @@ mod tests {
             content: "count these".into(),
             meta: String::new(),
             attachments: vec![],
+            ..Default::default()
         };
         let with = TimelineEntry {
             attachments: vec![LogAttachment {
@@ -712,6 +987,7 @@ mod tests {
             content: "one".into(),
             meta: String::new(),
             attachments: vec![],
+            ..Default::default()
         };
         let many = TimelineEntry {
             content: "one\n\ntwo\n\nthree".into(),
@@ -803,6 +1079,7 @@ mod tests {
             content: c.into(),
             meta: String::new(),
             attachments: vec![],
+            ..Default::default()
         };
         let one = timeline_content_height(&[e("a")], 80);
         let two = timeline_content_height(&[e("a"), e("b")], 80);
@@ -834,6 +1111,7 @@ mod tests {
             content: content.into(),
             meta: meta.into(),
             attachments: vec![],
+            ..Default::default()
         };
         assert!(is_error_timeline_entry(&e("anything", "error")));
         assert!(is_error_timeline_entry(&e("(failed to spawn claude)", "")));
@@ -853,6 +1131,7 @@ mod tests {
             content: content.into(),
             meta: String::new(),
             attachments: vec![],
+            ..Default::default()
         };
         let entries = vec![e(LogKind::User, "hello"), e(LogKind::Agent, "hi\nthere")];
         let w = 80;
@@ -876,6 +1155,7 @@ mod tests {
             content: content.into(),
             meta: meta.into(),
             attachments: vec![],
+            ..Default::default()
         };
         assert_eq!(
             entry_copy_text(&e(LogKind::Agent, "first\nsecond", "")),

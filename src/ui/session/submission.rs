@@ -187,7 +187,7 @@ fn session_block(session_id: &str, label: &str, sp: &dyn StateProvider) -> Strin
         return out;
     };
 
-    let entries = timeline_entries(&session.log);
+    let entries = timeline_entries(&session.log, &[], 0);
     let dropped = entries.len().saturating_sub(SESSION_ENTRY_LIMIT);
     let tail = &entries[dropped..];
 
@@ -238,7 +238,7 @@ pub fn is_dispatchable(display_prompt: &str, attachments: &[LogAttachment]) -> b
 /// block and exposed for tests.
 #[cfg(test)]
 fn session_transcript(session: &Session) -> Vec<String> {
-    timeline_entries(&session.log)
+    timeline_entries(&session.log, &[], 0)
         .iter()
         .map(|e| format!("{}: {}", timeline_label(e.kind, &session.backend), e.content))
         .collect()

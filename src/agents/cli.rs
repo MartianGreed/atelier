@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use super::parse::{parse_stream_json_with_facts, StructuredMode, TurnFact};
-use super::{append_agent_line, append_turn_failure, Backend};
+use super::{append_agent_event, append_agent_line, append_turn_failure, Backend};
 use crate::state::{LogKind, StateProvider, INLINE_STREAM_META};
 use crate::ui::session::ModelOption;
 use crate::ui::text::{trim_ascii_ws, trim_ascii_ws_end};
@@ -1182,7 +1182,7 @@ fn emit_structured_line(
         if let Ok(outcome) = parse_stream_json_with_facts(mode, line) {
             for event in outcome.events {
                 if !event.text.is_empty() {
-                    append_agent_line(sp, session_id, event.kind, &event.text, &event.meta);
+                    append_agent_event(sp, session_id, &event);
                 }
             }
             record_facts(sp, session_id, &outcome.facts);

@@ -95,12 +95,16 @@ keymap:
     next_session: ["j", "down"]
     prev_session: ["k", "up"]
     toggle_inspector: "I"
-    # Needs the kitty keyboard protocol to be distinguishable from backspace;
-    # rebind if your terminal does not negotiate it.
-    toggle_sidebar: "ctrl+h"
     focus_prompt: "p"
     focus_timeline: "t"
-    focus_sidebar: "s"
+    # Expands the selected timeline row: a file write as code, an edit as a diff.
+    toggle_expand: "o"
+    # Jumps straight into the agent list. `ctrl+h` is the one that also works
+    # while typing, since a plain letter would just be typed — but Ctrl+H and
+    # Backspace share one byte and terminals differ over which they report, and
+    # tmux setups often swallow it outright, so `h` and `s` are the reliable
+    # spellings.
+    focus_sidebar: ["h", "s", "ctrl+h"]
     scroll_down: "ctrl+d"
     scroll_up: "ctrl+u"
     open_item: "enter"
