@@ -152,12 +152,18 @@ impl State {
     /// The model id the submitted session starts on. With nothing configured
     /// for the picked agent the agent id stands in, which every backend's argv
     /// builder reads as "the CLI's own default".
+    ///
+    /// Canonicalized, so a config still carrying a legacy id names the model
+    /// the turn will actually run rather than one that no longer exists.
     fn initial_model(&self) -> String {
         let i = self.selected_agent as usize;
+        let agent = AGENTS[i].id;
         if self.agent_models[i].is_empty() {
-            AGENTS[i].id.to_string()
-        } else {
-            self.agent_models[i].clone()
+            return agent.to_string();
+        }
+        match crate::agents::cli::Kind::from_name(agent) {
+            Some(kind) => crate::agents::cli::canonical_model(kind, &self.agent_models[i]).to_string(),
+            None => self.agent_models[i].clone(),
         }
     }
 }
@@ -757,8 +763,9 @@ mod tests {
         s.prefill_from_session(&session_with("claude", "sonnet-4.6"));
         assert_eq!(s.project.as_str(), "dojo");
         assert_eq!(AGENTS[s.selected_agent as usize].id, "claude");
-        // A sub-session keeps the model it was spawned from.
-        assert_eq!(s.initial_model(), "sonnet-4.6");
+        // A sub-session keeps the model it was spawned from — under the name
+        // the turn actually runs, not the legacy id the parent recorded.
+        assert_eq!(s.initial_model(), "sonnet");
         assert_eq!(s.focused, Block::Task);
         assert!(s.task.is_empty());
     }

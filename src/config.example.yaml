@@ -9,7 +9,7 @@ defaults:
   #     codex: gpt-5.6-terra
   #     opencode: anthropic/claude-opus-4-8
   #     pi: anthropic/claude-fable-5
-  model: opus-4.6
+  model: opus
   project_dir: ~/code
   user:
     # Shown in the dashboard greeting. Blank → falls back to $USER capitalized.

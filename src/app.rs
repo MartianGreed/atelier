@@ -383,6 +383,7 @@ pub fn run(cfg: Config, store: Arc<JsonStore>) -> Result<()> {
     }));
 
     let mut app = App::new(cfg, store);
+    normalize_stored_models(&mut app);
     if !app.skin_supports_enhanced_keys(guard.enhanced_keys) {
         app.toast("warning: enhanced keyboard not negotiated");
     }
@@ -796,6 +797,7 @@ fn sync_model_catalog(app: &mut App) {
         return;
     };
     let backend = session.backend.clone();
+    normalize_session_model(app, &session);
     match app.catalog(&backend) {
         None => start_catalog_fetch(app, &backend),
         Some(Catalog::Ready(models)) => apply_catalog(app, &session, &models),
@@ -817,6 +819,38 @@ fn sync_model_catalog(app: &mut App) {
         if fresh != app.ss.model_options {
             app.ss.model_options = fresh;
         }
+    }
+}
+
+/// Rename every stored legacy model id at startup, so the dashboard and the
+/// sidebar name real models too — not just whichever session gets opened.
+fn normalize_stored_models(app: &mut App) {
+    let Ok(sessions) = app.store.list_sessions(None) else {
+        return;
+    };
+    for session in sessions {
+        normalize_session_model(app, &session);
+    }
+}
+
+/// Store the id the turn will actually run.
+///
+/// Sessions created by older builds — and by any config still carrying the
+/// versioned ids the shipped example once used — hold names like "opus-4.6",
+/// which the argv builder collapses to "opus" before the CLI ever sees them.
+/// The session then advertised a model that no longer exists. Rewriting the
+/// stored id changes nothing about the turn; it just stops the two disagreeing.
+fn normalize_session_model(app: &mut App, session: &Session) {
+    let Some(kind) = cli::Kind::from_name(&session.backend) else {
+        return;
+    };
+    let canonical = cli::canonical_model(kind, &session.model);
+    if canonical == session.model {
+        return;
+    }
+    let canonical = canonical.to_string();
+    if let Err(e) = app.store.set_session_model(&session.id, &canonical) {
+        tracing::warn!("normalizing {}'s model failed: {e}", session.id);
     }
 }
 
@@ -1541,6 +1575,26 @@ mod tests {
         assert_eq!(session.model, "codex", "rewritten to the CLI's default");
         let toast = f.app.toast.as_ref().expect("the rewrite is announced").0.clone();
         assert!(toast.contains("gpt-4o-imaginary"), "{toast}");
+    }
+
+    #[test]
+    fn a_legacy_model_id_is_renamed_to_the_one_the_turn_runs() {
+        let mut f = fixture();
+        f.app.cfg.agents.claude.bin = "/definitely/not/a/binary".into();
+        // What the shipped config used to seed, and what every session created
+        // from it still carries.
+        f.open_session("claude", "opus-4.6");
+        f.settle_catalog("claude");
+
+        let session = f.app.store.get_session("s1").unwrap().unwrap();
+        assert_eq!(session.model, "opus", "the id the argv already used");
+        // A rename, not a model change, so it is not announced.
+        assert!(f.app.toast.is_none());
+
+        // The picker then marks it without needing an extra row.
+        type_str(&mut f.app, "/model");
+        let ids: Vec<&str> = f.app.ss.model_options.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["claude", "opus", "fable", "sonnet", "haiku"]);
     }
 
     #[test]

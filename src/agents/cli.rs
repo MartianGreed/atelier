@@ -692,6 +692,21 @@ impl ArgvLink for Prompt {
     }
 }
 
+/// The id a backend should both store and send for `model`.
+///
+/// Sessions used to be created with versioned ids like "opus-4.6" — the shipped
+/// config said so — and the argv builder quietly collapsed them onto the tier
+/// alias. That left the UI naming a model that no longer exists while the turn
+/// ran a different one, so the collapse now applies to the stored id too and
+/// the two can't drift.
+pub fn canonical_model(kind: Kind, model: &str) -> &str {
+    match kind {
+        Kind::Claude => claude_model_arg(model),
+        // The other backends' ids come from their own catalogs verbatim.
+        _ => model,
+    }
+}
+
 /// Map atelier's stored model ids to what the claude CLI accepts. The tier
 /// aliases float to the latest version of each tier, which is what the picker
 /// promises; versioned legacy ids ("opus-4.6") collapse onto their alias, and
@@ -1290,6 +1305,27 @@ mod tests {
         for kind in [Kind::Claude, Kind::Codex, Kind::Opencode, Kind::Pi] {
             let argv = build_argv(kind, kind.default_bin(), &[], "opus-4.6", None, "the prompt");
             assert_eq!(argv.last().unwrap(), "the prompt");
+        }
+    }
+
+    #[test]
+    fn the_stored_model_is_the_one_the_turn_runs() {
+        // A legacy id names a model that no longer exists; storing the alias
+        // the argv already used keeps the UI honest about what ran.
+        assert_eq!(canonical_model(Kind::Claude, "opus-4.6"), "opus");
+        assert_eq!(canonical_model(Kind::Claude, "sonnet-4.6"), "sonnet");
+        assert_eq!(canonical_model(Kind::Claude, "haiku-4.5"), "haiku");
+        // Already canonical, the placeholder, and pinned full names are left be.
+        assert_eq!(canonical_model(Kind::Claude, "opus"), "opus");
+        assert_eq!(canonical_model(Kind::Claude, "claude"), "claude");
+        assert_eq!(canonical_model(Kind::Claude, "claude-opus-5"), "claude-opus-5");
+        // Other backends take their catalogs' ids verbatim.
+        for kind in [Kind::Codex, Kind::Opencode, Kind::Pi] {
+            assert_eq!(canonical_model(kind, "opus-4.6"), "opus-4.6", "{kind:?}");
+            assert_eq!(
+                canonical_model(kind, "anthropic/claude-opus-4-8"),
+                "anthropic/claude-opus-4-8"
+            );
         }
     }
 
