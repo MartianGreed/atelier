@@ -67,6 +67,12 @@ impl JsonStore {
         std::fs::create_dir_all(&base_dir)
             .with_context(|| format!("creating {}", base_dir.display()))?;
         std::fs::create_dir_all(base_dir.join("sessions"))?;
+        // Session transcripts carry the full conversation — often including
+        // secrets the user pasted or the agent read out of the tree — so the
+        // store is kept owner-only. Best-effort on every open, which also
+        // tightens stores created by older, laxer versions.
+        set_private_mode(&base_dir, 0o700);
+        set_private_mode(&base_dir.join("sessions"), 0o700);
 
         let mut inner = Inner::default();
         for (session, needs_rewrite) in read_all_sessions(&base_dir)? {
@@ -391,7 +397,23 @@ fn flush(base: &Path, inner: &Arc<Mutex<Inner>>, signal: &Signal) -> Result<()> 
 
 /// Serialize to a temp file then rename, so a reader never sees a half-written
 /// document. Matches the Zig writer's 2-space indentation.
+/// Restrict `path` to owner-only access. Best-effort: a chmod failure on a
+/// non-unix platform (or an exotic filesystem) must not abort the store.
+fn set_private_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+}
+
 fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
+    use std::io::Write;
+
     let text = serde_json::to_string_pretty(value)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -401,7 +423,12 @@ fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> 
         std::process::id(),
         crate::clock::now_ms()
     ));
-    std::fs::write(&tmp, text.as_bytes())?;
+    // Create, then lock down, then write: the temp file is never readable by
+    // others even in the window before the rename replaces the target.
+    let mut file = std::fs::File::create(&tmp)?;
+    set_private_mode(&tmp, 0o600);
+    file.write_all(text.as_bytes())?;
+    drop(file);
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -454,6 +481,32 @@ mod tests {
             backend_session_id: String::new(),
             log: Vec::new(),
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn store_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new("owner-only");
+        {
+            let store = JsonStore::open(tmp.path()).unwrap();
+            store
+                .create_session(session("s1", "scratch", 10, SessionStatus::Running))
+                .unwrap();
+            store.flush_now().unwrap();
+        }
+
+        let sessions_dir = tmp.path().join("sessions");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(tmp.path()), 0o700, "base dir");
+        assert_eq!(mode(&sessions_dir), 0o700, "sessions dir");
+        assert_eq!(mode(&sessions_dir.join("s1.json")), 0o600, "session file");
+
+        // Reopening a store created world-writable tightens it in place.
+        std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = JsonStore::open(tmp.path()).unwrap();
+        assert_eq!(mode(&sessions_dir), 0o700, "healed sessions dir");
     }
 
     #[test]
