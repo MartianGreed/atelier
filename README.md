@@ -153,6 +153,28 @@ keymap:
 
 Run `atelier config check` after editing to validate.
 
+## Security
+
+atelier's security posture is deliberately thin — it orchestrates CLIs you
+already trust and adds a few guarantees of its own:
+
+- **No shell, ever.** Agents run via direct `exec` with an argv built by
+  atelier; prompt text is passed as a single positional argument and never
+  interpreted. Working directories are validated to exist before a turn
+  starts.
+- **Credential hygiene.** By default atelier clears the backend's auth
+  environment variables (`ANTHROPIC_API_KEY` for claude) so a stale key in
+  your shell can't silently take over billing; see `auth:` and `unset_env:`
+  above to opt out or extend this.
+- **Private transcripts.** Session logs can contain anything you or the
+  agents read or wrote, so `~/.atelier/` and everything in it is created
+  owner-only (`0700` dirs, `0600` files) — and tightened in place on open if
+  an older install left it wider.
+
+What atelier deliberately does **not** do: sandbox the agents themselves.
+  Each CLI's own permission system (tool approvals, plan mode, etc.) remains
+  the boundary for what an agent may touch; atelier never widens it.
+
 ## How it works
 
 atelier spawns each agent's own CLI as a subprocess and maps one UX onto all of them — `claude --print`, `codex exec`, `opencode run`, `pi -p` — translating model selection, prompts, and session continuation into each backend's dialect. Streaming stdout is parsed per-backend (Claude and Codex emit structured JSON streams; others are handled generically) and rendered into the shared timeline. State is deliberately simple: one JSON file per session in `~/.atelier/sessions/`, appended live, so your history survives crashes and is trivially inspectable.
